@@ -53,25 +53,99 @@ def event_recall_or(
     window_clip_uid: Sequence[str],
     threshold: float,
 ) -> Dict[str, float]:
-    """One positive event = any window from that clip alarms."""
-    by_clip: Dict[str, List[float]] = defaultdict(list)
-    pos_clips = set()
-    for uid, is_pos, p in zip(clip_uids, clip_is_positive, window_probs):
-        by_clip[uid].append(float(p))
+    """Backward-compatible wrapper around event_level_metrics."""
+    return event_level_metrics(clip_uids, clip_is_positive, window_probs, threshold)
+
+
+def event_level_metrics(
+    clip_uids: Sequence[str],
+    window_positive: Sequence[bool],
+    window_probs: Sequence[float],
+    threshold: float,
+) -> Dict[str, float]:
+    """
+  - Positive clip: at least one scored window with train_label==1 (pos_core).
+  - Event recall: OR — any window from that clip >= threshold.
+  - Negative clip: appears in test with only train_label==0 windows.
+  - Event FP: clip-level false alarm if any window from that clip >= threshold.
+    """
+    by_clip_probs: Dict[str, List[float]] = defaultdict(list)
+    pos_clips: set[str] = set()
+    neg_clips: set[str] = set()
+
+    for uid, is_pos, p in zip(clip_uids, window_positive, window_probs):
+        by_clip_probs[uid].append(float(p))
+
+    for uid, is_pos in zip(clip_uids, window_positive):
         if is_pos:
             pos_clips.add(uid)
+        else:
+            neg_clips.add(uid)
+    neg_clips -= pos_clips
 
-    detected = 0
-    for uid in pos_clips:
-        if any(p >= threshold for p in by_clip.get(uid, [])):
-            detected += 1
+    detected = sum(
+        1 for uid in pos_clips if any(p >= threshold for p in by_clip_probs.get(uid, ()))
+    )
+    false_clips = sum(
+        1 for uid in neg_clips if any(p >= threshold for p in by_clip_probs.get(uid, ()))
+    )
     n_pos = len(pos_clips)
+    n_neg = len(neg_clips)
+    return {
+        "threshold": threshold,
+        "n_events_pos": n_pos,
+        "n_events_neg": n_neg,
+        "events_detected": detected,
+        "events_missed": n_pos - detected,
+        "event_recall_pct": 100.0 * detected / max(n_pos, 1),
+        "event_false_clips": false_clips,
+        "event_fp_rate_pct": 100.0 * false_clips / max(n_neg, 1),
+        "event_fp_per_1000_neg_clips": 1000.0 * false_clips / max(n_neg, 1),
+    }
+
+
+def event_level_from_pred(
+    clip_uids: Sequence[str],
+    window_positive: Sequence[bool],
+    window_pred: Sequence[bool],
+) -> Dict[str, float]:
+    """Same as event_level_metrics but decisions are precomputed (e.g. AND of two models)."""
+    by_clip: Dict[str, List[bool]] = defaultdict(list)
+    pos_clips: set[str] = set()
+    neg_clips: set[str] = set()
+
+    for uid, is_pos, fire in zip(clip_uids, window_positive, window_pred):
+        by_clip[uid].append(bool(fire))
+        if is_pos:
+            pos_clips.add(uid)
+        else:
+            neg_clips.add(uid)
+    neg_clips -= pos_clips
+
+    detected = sum(1 for uid in pos_clips if any(by_clip.get(uid, ())))
+    false_clips = sum(1 for uid in neg_clips if any(by_clip.get(uid, ())))
+    n_pos = len(pos_clips)
+    n_neg = len(neg_clips)
     return {
         "n_events_pos": n_pos,
+        "n_events_neg": n_neg,
         "events_detected": detected,
+        "events_missed": n_pos - detected,
         "event_recall_pct": 100.0 * detected / max(n_pos, 1),
-        "threshold": threshold,
+        "event_false_clips": false_clips,
+        "event_fp_rate_pct": 100.0 * false_clips / max(n_neg, 1),
+        "event_fp_per_1000_neg_clips": 1000.0 * false_clips / max(n_neg, 1),
     }
+
+
+def format_event_metrics_line(m: Dict[str, float], *, prefix: str = "") -> str:
+    return (
+        f"{prefix}event_rec={m['event_recall_pct']:.1f}% "
+        f"(tp_clip={int(m['events_detected'])}/{int(m['n_events_pos'])}) | "
+        f"event_FP={m['event_fp_rate_pct']:.1f}% "
+        f"(fp_clips={int(m['event_false_clips'])}/{int(m['n_events_neg'])}, "
+        f"~{m['event_fp_per_1000_neg_clips']:.1f}/1000 neg clips)"
+    )
 
 
 def fp_buckets_in_robbery_files(

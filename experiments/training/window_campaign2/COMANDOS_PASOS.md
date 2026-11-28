@@ -48,7 +48,8 @@ Progreso: `artifacts/logs/train_progress.json`
 ```bash
 python3 eval_campaign2_ensemble.py --data-root "$DATA" --pairs 49,53 11,49
 
-python3 eval_campaign2_events.py --data-root "$DATA" --exp-id 49 --threshold 0.5
+python3 eval_campaign2_events.py --data-root "$DATA" --threshold 0.5 0.8
+# Una pasada: ventana (rec+FP) + clip evento (rec OR + FP por clip negativo)
 ```
 
 ## Qué enviar tras una corrida
