@@ -3,9 +3,10 @@
 Inventario data_result + filtros de calidad (collect) + sanity_pose sobre poses.
 
 Uso:
-  python preflight_sanity_data_result.py --data-root /ruta/data_result
-  python preflight_sanity_data_result.py --data-root /ruta/data_result --debug 5
-  python preflight_sanity_data_result.py --data-root /ruta/data_result --json-out report.json
+  python3 -u preflight_sanity_data_result.py --data-root /ruta/data_result
+  python3 -u preflight_sanity_data_result.py --data-root /ruta/data_result --debug 5
+
+En SSH, usa ``python3 -u`` (o ``stdbuf -oL``) para ver la traza en tiempo real.
 
 Evalúa sanity en ``poses_full.npy`` si existe (grilla alineada a C3); si no, ``poses.npy``.
 """
@@ -14,6 +15,7 @@ from __future__ import annotations
 import argparse
 import importlib.util
 import json
+import os
 import sys
 import time
 import types
@@ -23,6 +25,21 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
+
+# Sin buffering en pipes/SSH (además recomendar ``python3 -u`` en CLI).
+os.environ.setdefault("PYTHONUNBUFFERED", "1")
+if hasattr(sys.stdout, "reconfigure"):
+    try:
+        sys.stdout.reconfigure(line_buffering=True)  # type: ignore[attr-defined]
+        sys.stderr.reconfigure(line_buffering=True)  # type: ignore[attr-defined]
+    except Exception:
+        pass
+
+
+def _log(msg: str, *, err: bool = False) -> None:
+    stream = sys.stderr if err else sys.stdout
+    print(msg, file=stream, flush=True)
+
 
 IAMODEL_DIR = Path(__file__).resolve().parents[1]
 SANITY_DIR = Path(__file__).resolve().parent
@@ -75,21 +92,44 @@ def _fmt_eta(seconds: float) -> str:
     return f"{m}m{sec:02d}s"
 
 
-def _collect_clip_dirs(data_root: Path) -> list[tuple[int, str, Path]]:
+def _collect_clip_dirs(
+    data_root: Path,
+    *,
+    progress_every: int = 250,
+) -> list[tuple[int, str, Path]]:
     """(folder_cat, cat_str, clip_dir) sorted."""
     out: list[tuple[int, str, Path]] = []
     if not data_root.is_dir():
         raise SystemExit(f"No existe data_root: {data_root}")
-    for cat_dir in sorted(data_root.iterdir()):
-        if not cat_dir.is_dir():
-            continue
+    t_scan = time.monotonic()
+    _log("[escaneo] listando categorías bajo data_result…")
+    cat_dirs = [p for p in sorted(data_root.iterdir()) if p.is_dir()]
+    _log(f"[escaneo] {len(cat_dirs)} carpetas en la raíz (nombres numéricos = categorías)")
+    for ci, cat_dir in enumerate(cat_dirs, start=1):
         cat_str = cat_dir.name
         folder_cat = _parse_category_dir_name(cat_str)
         if folder_cat is None:
+            _log(f"[escaneo]   omitida (no es cat): {cat_str}")
             continue
-        for clip_dir in sorted(cat_dir.iterdir()):
-            if clip_dir.is_dir():
-                out.append((int(folder_cat), cat_str, clip_dir))
+        _log(f"[escaneo] ({ci}/{len(cat_dirs)}) cat {cat_str} — listando clips…")
+        n_cat = 0
+        try:
+            children = list(cat_dir.iterdir())
+        except OSError as e:
+            _log(f"[escaneo]   ERROR leyendo {cat_dir}: {e}", err=True)
+            continue
+        for clip_dir in sorted(children):
+            if not clip_dir.is_dir():
+                continue
+            out.append((int(folder_cat), cat_str, clip_dir))
+            n_cat += 1
+            if progress_every > 0 and n_cat % progress_every == 0:
+                _log(
+                    f"[escaneo]   cat {cat_str}: {n_cat} clip_dirs "
+                    f"(acumulado corpus {len(out)}) +{_fmt_eta(time.monotonic() - t_scan)}"
+                )
+        _log(f"[escaneo]   cat {cat_str}: {n_cat} clip_dirs")
+    _log(f"[escaneo] corpus total: {len(out)} clip_dirs en {_fmt_eta(time.monotonic() - t_scan)}")
     return out
 
 
