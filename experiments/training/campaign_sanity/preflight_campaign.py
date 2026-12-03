@@ -256,6 +256,12 @@ def run_preflight_cell(
     if (config.get("sanity") or {}).get("enabled"):
         from sanity_split import apply_sanity_split
 
+        print(
+            "  [sanity] El reparto de arriba (seed 42, las 15 recetas) es el inventario "
+            "sin filtro. No es el corte de esta campaña. Ahora se evalúa sanity pose "
+            "y el plan se reescribe con esa lista.",
+            flush=True,
+        )
         manifest = artifacts_root(run_id) / "sanity_split_v1.json"
         plan = apply_sanity_split(plan, config, manifest_path=manifest, cell=cell)
         sync_plan_aug_totals(plan)

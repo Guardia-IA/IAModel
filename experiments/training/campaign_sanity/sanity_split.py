@@ -38,6 +38,9 @@ def _load_sanity():
     sanity_path = SANITY_DIR / "sanity_pose.py"
     spec_s = importlib.util.spec_from_file_location("sanity_pose_campaign", sanity_path)
     sanity_mod = importlib.util.module_from_spec(spec_s)
+    # dataclass busca el módulo en sys.modules. Si no está, revienta con
+    # 'NoneType' object has no attribute '__dict__' y el plan no se escribe.
+    sys.modules["sanity_pose_campaign"] = sanity_mod
     assert spec_s.loader is not None
     spec_s.loader.exec_module(sanity_mod)
     return sanity_mod.evaluate_sanity_pose, sanity_mod.SanityPoseConfig
