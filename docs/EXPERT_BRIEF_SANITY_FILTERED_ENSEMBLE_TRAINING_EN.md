@@ -1,108 +1,135 @@
-# Expert assignment — Sanity-filtered skeleton training, architectures, and ensembles
+Imagine you are a senior expert in machine learning, deep learning, and pose tracking / skeleton-based human activity recognition. You have been hired to design the next training campaign for a shoplifting detector that sees only 2D upper-body skeletons, not RGB video. Treat track identity, keypoint noise, temporal scale, class imbalance, and train/serve mismatch as first-class problems. Do not answer as a generic chatbot. Quantify trade-offs. Prefer one recommended path over a menu of equal options.
+
+The owner will only say “read the file.” Everything you need is below. Do not ask what they want you to do. The required output is specified again at the end of this file: one Markdown document in English.
+
+---
+
+# Kanvis Stage-1 — sanity-filtered binary training, cells, architectures, ensembles
 
 **Date:** 2026-12-03  
-**Product:** Kanvis Stage-1 shoplifting / concealment detector from **2D upper-body pose sequences** (not RGB video at inference).  
-**Audience:** An external agent.  
-**Language of your response:** English.
-
-**You must think as a senior expert in machine learning, deep learning, and pose tracking / skeleton-based human activity recognition.** Treat track identity, keypoint noise, temporal scale, class imbalance, and train/serve mismatch as first-class problems. Do not answer as a generic chatbot. Quantify trade-offs. Prefer one recommended path over a menu of equal options.
-
-**This document is self-contained.** You do not need the repository. Section 2 is the **final** sanity preflight (3 December 2026, after profile-turn grace and the relaxed limb-swap rule). Do not replace those counts with guesses.
+**Product:** Kanvis Stage-1. A supermarket detector that scores one tracked person from an 8-joint 2D pose sequence and raises a theft alarm. Later stages (HAR, object confirmation) exist and are **out of scope**.  
+**This document is self-contained.** Section 3 is the final sanity preflight of 3 December 2026. Do not replace those counts with guesses.
 
 ---
 
-## YOUR TASK
+## 1. What the owner is about to do
 
-The owner is about to **retrain** after applying a **geometric pose sanity filter** so that clips with teleports, limb swaps, and impossible skeleton jumps are **not** used as training labels. The hypothesis (see §4) is that unstable pose sequences inside **robbery-labeled** clips taught the model to treat **tracking glitches** as theft, which then fires on similar glitches in the store.
+They will retrain after a geometric **pose sanity** filter, so clips with teleports and impossible skeletons are not used as labels. The hypothesis: unstable pose snippets inside robbery clips taught previous models that a tracking glitch is theft, and the same glitch in the store then fires.
 
-They want:
+Decisions already taken:
 
-1. Train only on clips that **pass** sanity (and the existing quality gates).
-2. **Balance** the remaining set (robbery vs non-robbery).
-3. Apply **about five geometric augmentations per real clip**, without letting synthetics dominate one class.
-4. Train **several architectures**, not one.
-5. Build **ensembles** that are coherent: either diverse error modes or correlated strong models — **you must decide which and why**.
-6. Keep **robbery recall high** and push **false positives as low as possible**, judged eventually in **store / session** units, not only curated-clip F1.
+1. **Multiclass training is cancelled.** Do not recommend it, do not allocate runs to it, do not treat per-category accuracy as the objective. Folder ids still exist and still matter for stratification, hard negatives, and sampling. The **head is binary**: robbery vs not.
+2. **The next training version uses the pose sanity filter specified in §3.4.** A clip that fails it is not a training row, not a validation row, and not a test row. You must say whether that specification is right or what to change before the run.
+3. Split by **clip identity**. Validation and the final test are **real clips only**.
+4. Proposed augmentation: about **five geometric variants per training clip**. You may reject or change the number.
+5. Several architectures, then an ensemble. You decide similar vs diverse members.
+6. Objective: **high robbery recall**, then the **lowest false-positive rate** you can hold. Judge this in store/session units as well as curated-clip units.
 
-### What you MUST deliver
+What you must decide (the rest of this file is the evidence):
 
-One Markdown file, suggested name `EXPERT_RESPONSE_SANITY_ENSEMBLE_YYYYMMDD.md`, containing:
-
-1. **Executive summary** (≤12 bullets): what to train next, what to drop, expected FP/recall direction.
-2. **Answers to every question Q1–Q19** in §9. If data are missing, state the assumption and give a conditional recommendation. **Q8, Q17, Q18 and Q19 are mandatory:** other architectures, whether the category mix (especially category 6) should be cut or some negative categories expanded, and any further recommendation or question you believe would improve the model.
-3. **Concrete campaign recipe**: dataset filters, the **clip-level split** in §2.3 (say if 80/10/10 should be pinned), sequence length and time base, augmentation policy (whether **5 variants per training clip** is right, or fewer, or class-dependent — **validation and test stay real clips only**), architecture shortlist (6–12 runs max, with epoch/LR/early-stop), ensemble rule, seeds, and a **do-not-run** list.
-4. **Why sanity filtering helps or hurts recall** under the failure modes in §3.
-5. **Ranked 6-week plan** with cost S/M/L and the metric that would kill the plan.
-6. **Acceptance criteria** in both **curated-clip** units and **session / interaction** units.
-7. **Architectures the owner has not tried** (or under-tried) that you would add, with a one-line reason each, and which ones you would **not** add.
-8. **Anything else you think matters** (§9 Q19). Do not stop at the numbered questions. Add recommendations, risks, and the questions the owner should answer next if they would change the campaign.
-
-Do not ask the owner what they want you to do. The task is this document.
+- Which **binary cells** to run (full vs filtered poses, baseline vs FP-hardened, and whether a cell is missing).
+- Whether category 6 is too large.
+- Architectures **not** already in the shortlist, and how many epochs.
+- How to select checkpoints and thresholds (not validation accuracy).
+- Whether five augmentations help or confound the sanity ablation.
 
 ---
 
-## 1. Product and pose contract
+## 2. Product, labels, and how a clip is stored
 
-### 1.1 What the model sees
-
-- One tracked person, **8 joints**, order: left/right shoulder, elbow, wrist, hip.
-- Tensor typically **`[T, 8, 2]`** normalized image coordinates (x/W, y/H).
-- Files per exported user: `poses_full.npy` (fixed grid aligned to video frames), optional `poses.npy` (filtered / shorter), `valid_mask.npy`, `meta.json`.
-- Production motion stage scores **fixed time buffers** (historically **8 s at ~12 Hz → 96 frames**, stride often **4 s**), not an arbitrarily long labeled clip.
-- A later HAR / object stage may confirm alarms. **This brief is Stage-1 pose motion only.**
-
-### 1.2 Business targets (do not confuse units)
+### 2.1 Business targets (do not confuse units)
 
 | Target | Number | Unit |
 |--------|--------|------|
-| Store load | ~**1000 interactions/day** (one store, multiple cameras) | session / interaction |
-| Working FP budget while iterating | on the order of **~10 false sessions / 1000** | session |
-| Aspirational FP | closer to **≤ a few false alarms / 1000 interactions** | session |
-| Owner preference | **high robbery recall**, then **minimum FP**. A point with recall ~50% and almost no daily FP can beat a point with recall ~75% and several FP/day. Exact cut is a product choice; propose an operating curve, not a single accuracy. |
-| Historical campaign config (clip val, not store) | `target_recall_pct: 60`, `target_fp_rate_pct: 0.01` | **clip** — extremely strict; treat as aspiration, not as a number already achieved |
+| Store load | ~1000 interactions/day, one store, several cameras | session / interaction |
+| Working FP budget while iterating | on the order of ~10 false sessions / 1000 | session |
+| Aspirational FP | a few false alarms / 1000 interactions | session |
+| Owner preference | High robbery recall first, then minimum FP. A point with recall ~50% and almost no daily FP can beat recall ~75% with several FP/day. Propose an operating curve. |
+| Old campaign config | `target_recall_pct: 60`, `target_fp_rate_pct: 0.01` | **clip**. Treat 0.01% FP as aspiration, not a number already achieved. |
 
-**Aggregation:** if each interaction contains about *k* overlapping decisions with per-decision FP rate *p*, session FP is about `1 − (1 − p)^k`. Curated **per-clip** FP of ~2% can look like **~10% of sessions** when *k* is a handful. Any recipe that only optimizes clip F1 can miss the product.
+**Aggregation.** If each interaction contains about *k* overlapping decisions with per-decision FP rate *p*, session FP is about `1 − (1 − p)^k`. A curated per-clip FP of ~2% can look like ~10% of sessions. Decisions are correlated, so this is an upper illustration, not a store measurement. State the *k* you assume.
 
-### 1.3 Labels
+### 2.2 Labels
 
-- Folder categories under `data_result/<category>/<clip>/`.
-- **Robbery / concealment positive:** categories **6 and 14** (binary task). Other folders are negative actions (browse, pay, walk, etc.).
-- **One label per clip.** The label does not mark the exact frame of the gesture.
-- Known label noise: category 6 includes motions that look like pocketing; some are **not theft of store goods** (own phone, own item). Skeleton XY cannot see object ownership.
-- Many robbery clips were **filmed on purpose** in an aisle (planned, single person), not only mined from store incidents.
+- On disk: `data_result/<category>/<clip_name>/`.
+- **Binary positive = category 6 or 14.** Every other folder id is negative.
+- One label per clip. The label does not mark the frame of the gesture.
+- Category 6 includes concealment-like motion. Some clips are not theft of store goods (own phone, own item). Skeleton XY cannot see object ownership. That is a precision ceiling.
+- Many category-6 clips were filmed on purpose in an aisle (one person, planned). They are valid positives. Do not drop the class because it was staged. You may **subsample** it.
+
+### 2.3 Directory layout of one clip
+
+```
+data_result/<category>/<clip_name>/
+  meta.json                 # users, track ids, duration, video_source, t_start, t_end
+  clip.mp4                  # the segment, when the extractor kept it
+  user_<track_id>/
+    poses_full.npy          # fixed frame grid, aligned to the video
+    poses.npy               # filtered sequence (shorter; low-confidence frames removed)
+    valid_mask.npy          # length T, True where poses_full has a usable person
+```
+
+`single_user_only` is true in the campaign: a clip with more than one user in `meta.json` is dropped before training. The December preflight rejected **186** clips for `no_users` and **1** for a missing `meta.json`.
+
+### 2.4 The array the model actually consumes
+
+Measured on a real export (`poses_full2.npy` and `poses_full.npy`):
+
+| Property | Value |
+|----------|--------|
+| Rank and shape | `float32`, **`(T, 8, 2)`** |
+| Example lengths | 92 frames and 160 frames on two real files. T is the clip, not a fixed 96. |
+| Channels | `x, y` only. No confidence channel in the array. |
+| Coordinate range | Image-normalized, about **0–1** (`x/width`, `y/height`). A real file spanned roughly 0.07–0.99. |
+| Missing joints or empty frames | **NaN**. One real `poses_full.npy` starts with an all-NaN frame. `np.isfinite` is false on that file. |
+| Joint order (index) | 0 left shoulder, 1 right shoulder, 2 left elbow, 3 right elbow, 4 left wrist, 5 right wrist, 6 left hip, 7 right hip. |
+
+**`poses_full.npy`** is the grid aligned to video time. Empty frames stay in the array as NaN so index *i* matches video frame *i*. **`valid_mask.npy`** has shape `(T,)` and the same length. Training, when `pose_source=full`, requires that mask: effective length is `valid_mask.sum()`, and the clip is dropped if that sum is below the minimum sequence length.
+
+**`poses.npy`** (`pose_source=filtered`) is the compact sequence after low-confidence frames are removed. It is **not** the same timeline as the video. A model trained on it does not see the same gaps production sees in an 8-second buffer.
+
+What the training dataset does after load (legacy and current campaign):
+
+1. Replace non-finite values (NaN → 0 in the dataset path).
+2. Optional spatial / temporal augmentation **on the training split only** (mirror, small rotate, scale, shift, noise, speed).
+3. `add_velocity`: `(T, 8, 2)` becomes **`(T, 8, 4)`** = `(x, y, dx, dy)` with a first-frame difference. Velocity is computed **before** the temporal resize, so a later resample makes position and velocity physically inconsistent.
+4. `temporal_resize` to a fixed `seq_len` (64 or 96 depending on the experiment). Longer clips are subsampled with `linspace`. Shorter clips are padded by **repeating the last frame**.
+5. Joints are flattened to one feature vector per frame.
+
+Production does **not** do step 4 on a whole labeled clip. It scores a **fixed buffer**, historically **8 s at ~12 Hz → 96 frames**, stride often **4 s** (50% overlap). A 4 s theft and a 20 s browse become the same tensor under full-clip training. Duration can leak into the label. An 8 s window campaign on the same curated clips **did not beat** the full-clip ensembles on the published curated metrics (window FP several times higher at similar recall). Do not propose “just train 8 s windows again” unless you name the single change that makes the new run informative (label policy, negatives, sanity, no resample).
 
 ---
 
-## 2. How much data (final preflight, 3 December 2026)
+## 3. How much data (final preflight, 3 December 2026)
 
-Source: `preflight_sanity_20261203_171552.json`. Same root the next campaign should use: `/media/8TB/DatosEntrenamiento/datos_limpios_triton/data_result`. Runtime 25 min. Rules in force: profile-turn grace **and** limb-swap only when both wrists cross **and** shoulder-width/torso ≥ 0.40, more than 3 such frames.
+Source: `preflight_sanity_20261203_171552.json`. Root: `/media/8TB/DatosEntrenamiento/datos_limpios_triton/data_result`. Runtime 25 min. Rules in force: profile-turn grace, and a limb-swap only when **both** wrists cross **and** shoulder-width/torso ≥ 0.40, on more than 3 frames.
 
 | Pool | Count |
 |------|------:|
-| Clip directories on disk | **23 924** |
-| Rejected before sanity (no users / no meta) | **187** (186 `no_users`, 1 `no_meta_json`) |
+| Clip directories | **23 924** |
+| Rejected before sanity | **187** |
 | Quality-OK candidates | **23 737** |
 | **Sanity PASS (usable)** | **19 717** |
 | Sanity FAIL | **4 020** |
 | Fail rate on candidates | **16.94%** |
 
-Earlier, stricter rules failed on the order of **half** the candidates, and about **42%** of category 6. A mid pass (profile grace only) still failed **7 198** clips. This pass fails **4 020**.
+History, so you do not quote the old rates as current: a strict filter failed on the order of **half** the candidates and about **42%** of category 6. Profile-turn grace alone still failed **7 198**. This pass fails **4 020**.
 
-### 2.1 Fail reasons (the 4 020)
+### 3.1 Why the 4 020 failed
 
-| `fail_reason` | Clips |
-|---------------|------:|
-| `track_teleport_step` | 2 585 |
-| `torso_orientation_step` | 793 |
-| `keypoint_teleport_step` | 618 |
-| `unstable_warmup_extremities` | 15 |
-| `no_skeleton` | 9 |
+| `fail_reason` | Clips | Meaning |
+|---------------|------:|---------|
+| `track_teleport_step` | 2 585 | Hip or shoulder midpoint jumps more than ~0.45 × torso length in one frame (after a short warmup). Person-anchor teleport / track switch. |
+| `torso_orientation_step` | 793 | Shoulder-width/torso or shoulder-line angle jumps too hard, and the profile-turn grace did **not** accept it (anchor moved, or width did not recover within ~16 frames). |
+| `keypoint_teleport_step` | 618 | One of the 8 joints moves more than ~0.38 × torso length in one frame, and grace did not accept it. |
+| `unstable_warmup_extremities` | 15 | Wrists wild only in the warmup. |
+| `no_skeleton` | 9 | No valid torso (both shoulders + both hips) anywhere. |
 
-`limb_identity_swap` does **not** appear: brief profile, back-view, and one-arm reaches no longer fail the clip. Remaining fails are mostly a person-anchor teleport.
+`limb_identity_swap` is **absent**. A profile, a back view, or one arm reaching across the body no longer fails the clip.
 
-### 2.2 Category distribution
+### 3.2 Category table
 
-Folder id is the training label. **Binary positive = category 6 or 14.** Other ids are non-robbery actions. The owner does not want you to invent semantic names for ids that are not 6 or 14.
+Binary positive = **6 or 14**. Do not invent names for the other ids.
 
 | Category | Clip dirs | Sanity fail | Sanity pass | Fail % of evaluated |
 |---------:|----------:|------------:|------------:|--------------------:|
@@ -117,128 +144,121 @@ Folder id is the training label. **Binary positive = category 6 or 14.** Other i
 | 8 | 6 | 2 | 4 | 33.3% |
 | 9 | 920 | 167 | 747 | 18.3% |
 | 10 | 6 | 5 | 1 | 83.3% |
-| 11 | 3 | 0 | 0 | — (none reached sanity) |
+| 11 | 3 | 0 | 0 | none reached sanity |
 | 12 | 13 | 1 | 12 | 7.7% |
 | 13 | 81 | 24 | 56 | 30.0% |
 | **14 (robbery)** | **401** | **36** | **365** | **9.0%** |
 
-Pass counts sum to 19 714; the summary reports 19 717 (three clips sit in the gap between per-category lines and the global counter — do not “fix” it).
+Pass counts sum to 19 714; the summary says 19 717. Do not “fix” the three-clip gap.
 
-**Usable binary prior (sanity pass):**
+**Usable binary prior:**
 
-- Positives: 3 808 + 365 = **4 173** (category 6 is **91%** of positives).
-- Negatives: 19 717 − 4 173 = **15 544**.
-- Positive rate among usable clips: **4 173 / 19 717 ≈ 21.2%**.
-- Category 6 alone is **3 808 / 19 717 ≈ 19.3%** of everything you would train on. On disk it is already 4 192 / 23 924 ≈ 17.5% of folders. The store prior is far below 1%.
+- Positives: 3 808 + 365 = **4 173**. Category 6 is **91%** of positives.
+- Negatives: **15 544**.
+- Positive rate: **4 173 / 19 717 ≈ 21.2%**.
+- Category 6 alone is **≈ 19.3%** of all usable clips. The store prior is far below 1%.
 
-The owner’s worry, which you must answer in Q17: **too many category-6 clips may hurt the model** (staged aisle robberies dominate the positive class and pull the decision boundary). You may recommend subsampling category 6, upweighting scarce negatives, or collecting more of a specific negative id. Do not drop category 6 entirely.
+Categories 8, 10, 11, 12 are too small to learn as their own negative modes. Category 7 fails sanity **48%** of the time; 3 and 5 contribute the most absolute fails after the teleports (571 and 1 126). Those may be glitch-heavy rather than “hard but human” negatives.
 
-**Usable training set** for the next campaign means:
+Do not put the 4 020 sanity fails back into training to recover recall.
 
-1. Pass existing collect quality (single primary user, minimum length / valid-frame policy as configured).
-2. Pass **`evaluate_sanity_pose`** on `poses_full.npy` when it exists.
-3. Then split **by clip identity** (never by augmented row) into train / val / test.
+### 3.3 What the filter is for
 
-Do not put the 4 020 sanity fails back into training to “recover recall.”
+Sanity answers one question: **is this skeleton geometrically stable enough to learn from?** It is not a theft classifier and it is not an occlusion filter. A missing wrist, a short profile, or a person facing away can be a normal robbery clip. A skeleton that teleports, swaps identity, or grows impossible arms is not.
 
-### 2.3 Split and augmentation (this is the protocol — judge it)
+Production already skips motion when sanity is false. Training on clips production would drop is a train/serve mismatch. Training on robbery clips that contain a real teleport can teach “glitch ⇒ theft.”
 
-The split is **by clip identity**, stratified **by folder category**, so each category keeps roughly the same train/val/test mix. A clip’s augmented copies never cross into another split. Frame-level or window-level random splits are not what this campaign does.
+The numbers in §3 are this specification, not an older stricter one.
 
-**Ratios the code will actually apply** (`suggest_split_ratios` in `model_config.py`), unless the run pins them:
+### 3.4 Specification of the filter the next version will train on
 
-| Usable clips N | Train | Val | Test |
-|----------------|------:|----:|-----:|
-| N &lt; 200 | 60% | 20% | 20% |
-| 200 ≤ N &lt; 2 000 | 70% | 15% | 15% |
-| 2 000 ≤ N &lt; 20 000 | **75%** | **12.5%** | **12.5%** |
-| N ≥ 20 000 | 80% | 10% | 10% |
+**Input.** `poses_full.npy` when it exists: `(T, 8, 2)` xy, NaN = missing. The active window is the first-to-last frame that has a valid torso (both shoulders, both hips, finite, torso length not degenerate). A clip with `T < 8` fails `too_few_frames`. No torso anywhere fails `no_skeleton`.
 
-After sanity, **N = 19 717**, which is **just under 20 000**, so the default heuristic is **75% / 12.5% / 12.5%**, not 80/10/10. The window-campaign config file hardcodes **80/10/10**. The owner thinks of the campaign as **80/10/10**. You must say which to pin and why. Roughly, on the sanity-pass pool:
+**Not active in this spec** (threshold 0 = off): requiring most frames to show all 8 joints (`min_full_skeleton_frame_ratio = 0`), and requiring most frames to have a torso (`min_valid_torso_ratio = 0`). Occlusion is left to the separate wrists gate in production.
 
-| Split if pinned 80/10/10 | Clips (all categories) | Of which positives (6+14), if the prior holds |
-|--------------------------|-----------------------:|-----------------------------------------------:|
-| Train | ~15 774 | ~3 338 |
-| Val | ~1 972 | ~417 |
-| Test (final, touched once) | ~1 972 | ~417 |
+**Fail the whole clip if any of these is true:**
 
-| Split if the heuristic wins (75/12.5/12.5) | Clips | Positives (6+14), if the prior holds |
-|--------------------------------------------|------:|-------------------------------------:|
-| Train | ~14 788 | ~3 130 |
-| Val | ~2 465 | ~522 |
-| Test | ~2 465 | ~522 |
+| Check | Rule | Fail reason |
+|-------|------|-------------|
+| Person jumps | After a warmup of 4 frames, hip midpoint or shoulder midpoint moves more than **0.45 × current torso length** in one frame | `track_teleport_step` |
+| A joint flies | Any of the 8 joints moves more than **0.38 × torso length** in one frame, unless profile grace (below) accepts it | `keypoint_teleport_step` |
+| Torso spins like a glitch | Shoulder-width/torso changes by more than **0.25** in one frame, or the shoulder line rotates more than **40°** while shoulders are wide enough (width/torso ≥ 0.12), or a collapsed shoulder width (under 0.06) suddenly expands by more than 0.08. Profile grace can waive these | `torso_orientation_step` |
+| Both arms swapped, facing the camera | Shoulder-width/torso ≥ **0.40** (left and right are separable) **and both** wrists are closer to the opposite shoulder (cross distance < 0.65 × same-side distance). More than **3** such frames | `limb_identity_swap` |
+| Repeated identity breaks | More than **8%** of track steps have a hip jump > 0.75 × torso or a torso-scale change > 40% | `hip_or_scale_jumps` |
+| Impossible arms | More than 10% of frames (at least 3) have an arm bone shorter than 0.008 × torso or longer than 3.5 × torso | `implausible_bone_lengths` |
+| Chunk stitch | On an overlap stem, hip jump at the stitch > 0.75 × torso | `overlap_stitch_teleport` |
 
-Those positive counts are **19 717 × ratio × 0.212**. They are not a per-category guarantee: stratification is by folder id, so a tiny category (8, 10, 11, 12) can land **zero** clips in val or test. Say how you protect those ids (merge, drop, or force at least one clip into val).
+**Kept on purpose (do not treat these as fails):**
 
-**Augmentation the owner wants, and where it is forbidden:**
+- Front → side → front. If the anchor (hip/shoulder) step on that frame is ≤ **0.32 × torso** and shoulder width returns to at least **55%** of the recent frontal width within **16 frames**, orientation and keypoint jumps in that episode are waived (`profile_turn_grace`).
+- Profile or back view. Shoulders close together in the image (width/torso < 0.40) so “left wrist nearer the right shoulder” is not an identity swap.
+- One arm reaching across the body. A swap counts only when **both** wrists are on the wrong side.
+- A missing elbow or wrist for a few frames. Incomplete skeletons are not a fail while the full-skeleton ratio gate is off.
 
-- **Train only:** about **5 geometric variants per real training clip** (on top of the original, or instead of counting the original — you must pick). Same multiplier for every class unless you argue otherwise.
-- **Val: real clips only.** Use val to choose epoch, threshold, and ensemble. No synthetic rows.
-- **Final test: real clips only.** No augmentation, no threshold search, no second look after you have quoted the number.
-- Historical mass augmentation used **~15 recipes** and a target near **100 000** train rows. That is **not** the proposal. Five is.
+**Where it sits in the next campaign.** Quality gate first (single user, file present), then this filter, then the clip-level split. The same pass/fail bit is used for train, val, and test. The 4 020 fails in §3.1 are exactly this spec. You may tell the owner to change a threshold before training. You may not silently train on the fails.
 
-Five variants on ~15 800 train clips is on the order of **~80 000–95 000** train rows if the original is kept. The owner wants you to say whether that is a good idea, whether 5 should be **less for the majority class and more for scarce classes**, or whether augmentation should be **off** for a first sanity-filtered run so the ablation stays readable.
+Hypothesis to stress-test: this filter removes the “glitch ⇒ theft” mode and does not replace mining real shopping false alarms. The falsifier is one architecture, one split, sanity on vs off, false positives at fixed recall on a frozen test.
 
 ---
 
-## 3. Pose sanity filter (what it is and what just changed)
+## 4. Multiclass is over. Binary cells that exist today
 
-### 3.1 Purpose
+Previous campaigns trained **both** multiclass and binary. Multiclass cells were `mc_full`, `mc_full_merge`, `mc_filtered`, `mc_filtered_merge` (each category as its own class, sometimes merging rare ids 8–13 into a class 99, sometimes dropping categories with fewer than 50 clips). **Do not run those cells.** The product alarm is binary. A 15-way head spends capacity on distinctions the alarm does not use, and rare ids (8, 10, 11, 12) cannot support their own class.
 
-Sanity answers: **is this skeleton sequence geometrically stable enough to train or run motion models?**
+The binary grid that **does** exist is the Cartesian product of three switches. You must say which cells to keep, which to drop, and whether one is missing.
 
-It is **not** an occlusion filter. Missing wrists are a separate gate in production (`wrists_visible`). Sanity looks for **instability**: identity switches, single-frame teleports, left/right limb swaps, impossible bone lengths, bad chunk stitches.
+### 4.1 The three switches
 
-Production already **skips motion** when sanity is false. Training on clips that production would drop is a **train/serve mismatch**. Training on robbery clips that contain **real teleports** can teach **“glitch ⇒ robbery”** if those artifacts are more common in the positive folder than in negatives.
+**Pose source**
 
-### 3.2 Main fail reasons (names)
+| Value | File | Timeline |
+|-------|------|----------|
+| `full` | `poses_full.npy` + `valid_mask.npy` | Frame *i* matches the video. NaNs and masked frames stay on the grid. This is the closer match to a production buffer. |
+| `filtered` | `poses.npy` | Compact sequence. Gaps are deleted, so the motion is time-warped before the model even resizes it. |
 
-| `fail_reason` | Intuition |
-|---------------|-----------|
-| `track_teleport_step` | Hip or shoulder midpoint jumps more than ~**0.45 × torso length** in one frame (after a short warmup). Classic track switch. |
-| `keypoint_teleport_step` | Any of the 8 joints moves more than ~**0.38 × torso length** in one frame even if the hip stays put (wrist/elbow pop). |
-| `torso_orientation_step` | Shoulder-width / torso ratio or shoulder-line angle jumps too hard (`max` ratio step ~**0.25**, angle ~**40°**), or a collapsed shoulder width suddenly expands. **This fires on real profile turns**, not only on glitches. |
-| `limb_identity_swap` | **Not in this preflight’s fail list.** A frame counts only if shoulder-width/torso ≥ **0.40** (facing the camera) **and both** wrists sit on the opposite shoulder. Up to **3** such frames are allowed. Profile, back view, and a single arm reaching across the body do not count. |
-| `hip_or_scale_jumps`, `implausible_bone_lengths`, `overlap_stitch_teleport`, `incomplete_skeleton` | Other geometric rejects. Full-skeleton ratio gate is **off** by default (`min_full_skeleton_frame_ratio = 0`). |
+**Class map** (almost irrelevant now that the head is binary, but it still **drops clips**)
 
-### 3.3 December 2026 change (profile-turn grace) — assume it is ON unless you argue to turn it off
+| Id | Effect |
+|----|--------|
+| `drop_below_50` | Categories with fewer than 50 clip directories are **excluded**. With the table in §3.2 that removes 8, 10, 11, 12 (and would have removed 13 if it had stayed under 50; 13 has 81 dirs, so it stays). Positives 6 and 14 are never dropped by this rule. |
+| `full` | Keep every folder 0–14, including the tiny ones. |
+| `merge_rare` | Multiclass only (8–13 become class 99). Dead for this campaign. |
 
-Natural behavior the owner observed: person **faces the camera**, **turns slightly toward a cart**, skeleton **flattens in profile**, then **faces front again**. No hip teleport, motion is human.
+**Augmentation / loss profile**
 
-New rule (conceptual):
+| Id | What it changes |
+|----|-----------------|
+| `baseline` | Target about **4 negatives per robbery** in the training plan (`negative_to_robbery_ratio: 4`). No extra FP loss. |
+| `fp_hardened` | Target about **6 negatives per robbery**. Loss type **asymmetric**. **Hard-negative mining** on. When the old mass-augmentation planner runs, negatives are boosted ×1.35 and robbery variants are cut ×0.85. This profile was designed for the **15-variant** mass augmentation, not for the new “5 variants, train only” proposal. Say whether hardening still means anything if you cap augmentation at 5 and you already subsample category 6. |
 
-- If the shoulder-width collapse/jump would have failed orientation (or a keypoint step), **but** the hip/shoulder **anchor step** on that frame is small (≤ ~**0.32 × torso**), **and** shoulder width **recovers** toward the recent frontal width within ~**16 frames**,
-- then that episode is **not** a sanity failure.
+### 4.2 The four binary cells
 
-Still fail: large **anchor** teleports, a sustained frontal swap of **both** arms, implausible bones, stitches. One-arm reaches and brief profile or back views are kept. That is why category 6 fail rate fell to **9.2%**.
+| Cell | Task | Poses | Class map | Profile | What it actually is |
+|------|------|-------|-----------|---------|---------------------|
+| `bin_full` | binary | `poses_full.npy` | `drop_below_50` | baseline | Default full-grid skeletons. Drops tiny categories. 4:1 negative target. This is the cell to beat. |
+| `bin_full_hardened` | binary | `poses_full.npy` | **`full`** (tiny categories **kept**) | fp_hardened | Same poses as `bin_full`, but **harder FP loss** and, inconsistently, it **keeps** categories 8/10/11/12 that `bin_full` drops. |
+| `bin_filtered` | binary | `poses.npy` | `drop_below_50` | baseline | Same labels and drops as `bin_full`, but the **compact** sequence. A different time base, not a small tweak. |
+| `bin_filtered_hardened` | binary | `poses.npy` | `drop_below_50` | fp_hardened | Filtered poses **plus** the FP-hardened loss. Unlike `bin_full_hardened`, this one **does** drop tiny categories. The hardened pair is not a clean ablation. |
 
-**Your job includes:** say whether this grace is the right inductive bias for training, whether 16 frames / 0.32 is too loose for 12 Hz data, and whether robbery recall will rise because true concealments in profile are kept.
+There is **no cell** whose only extra factor is “sanity pass.” Sanity is a new gate in front of all of them. There is **no cell** that trains on native 8 s windows under this binary grid (that was a separate campaign). There is no cell with the new 5-variant policy written down; mass augmentation (`variants_per_clip: 15`, target ~100 000 train rows) is the old one and is **not** what the owner is proposing now.
 
-### 3.4 Hypothesis you must stress-test
+You must say:
 
-> Unstable pose snippets inside robbery clips were associated with the positive label. In the store, a benign shopper with a similar tracking pop is scored as theft. Filtering those clips before training should cut that false-positive mode **without** being a substitute for hard-negative mining of real shopping behavior.
+- Whether the next campaign is **one** cell (`bin_full` + sanity) plus ablations, or several.
+- Whether `bin_filtered*` is worth the GPU given the timeline mismatch.
+- Whether `fp_hardened` should be redefined (loss and sampling only) so it does not secretly change which categories exist.
+- Whether any **new** cell is justified (for example sanity-on vs sanity-off on `bin_full` only; or a native-rate window cell). Name it and say what it is **not** allowed to change at the same time.
 
-Argue for or against. Name an experiment that would falsify it (for example: same architecture, same split, sanity-on vs sanity-off, report FP at fixed recall on a **frozen** test, plus a slice of test clips that fail sanity held out of both trains).
+GPU budget: historically **2 jobs** on one GPU. A grid of 4 cells × 12 architectures is out of scope unless you cut architectures first.
 
 ---
 
-## 4. What was trained before (full-clip campaign, ~November 2026)
+## 5. Architectures already tried
 
-This is the “campaign from about a month ago,” not the unfinished 8-second window campaign.
+Shortlist kept in November 2026 after a binary-full validation (ids are catalog numbers):
 
-### 4.1 Protocol
-
-- One labeled clip → time-resampled to a fixed **`seq_len` (often 64 or 96)** → one score.
-- A 4 s theft and a 20 s browse become the **same length**. Duration can leak into the label.
-- Production does **not** feed that warped full clip; it feeds **~8 s native-rate buffers**.
-- An audit found **8 s window training on the same curated clips did not beat full-clip ensembles** on the metrics they published (window FP several times higher at similar recall). Do **not** propose “just train 8 s windows on the same clips” unless you explain what was unfair and what you change (labels at window level, negatives from store, no resampling, sanity, etc.).
-
-### 4.2 Architectures actually shortlisted (12 experiment IDs)
-
-From the campaign config comment (IDs are catalog numbers, not a claim that every ID was equally strong):
-
-| ID | Family (as named in config) |
-|----|-----------------------------|
+| Ids | Family |
+|-----|--------|
 | 5 | TCN |
 | 11, 12 | Dilated TCN |
 | 13 | Residual TCN |
@@ -248,206 +268,150 @@ From the campaign config comment (IDs are catalog numbers, not a claim that ever
 | 53 | Conformer-style |
 | 57 | Multi-stage TCN |
 
-Dropped earlier as weak tails (not because F1 collapsed below ~69 on that val): some plain TCNs, a dilated TCN, some transformers, a conformer-lite, a multi-stage TCN.
+Dropped earlier as a weak tail, not because F1 fell below ~69 on that val: some plain TCNs, one dilated TCN, some transformers, a conformer-lite, one multi-stage TCN.
 
-**Deployed / often cited pair:** models **48 and 49** (TCN-GRU family), combined with a **mean** (or AND) rule. On one **curated clip** test, a strong full-clip ensemble region was roughly:
+Often-cited deployed pair: **48 and 49** (TCN-GRU), combined by mean or AND. On one curated full-clip test, strong single models sat near **80% recall** and about **2–3% FP** on curated negatives. Ensembles inside a ≥66% recall band reached **well under 1% clip FP** on that same curated test. Store false alarms were still on the order of **~10% of interactions**. Do not treat the curated number as the store number.
 
-- Around **80% recall** with about **2–3% FP** on curated negatives for strong single models.
-- Ensembles inside a **≥66% recall** band reaching **well under 1% clip FP** on that same curated test (examples quoted in an internal audit: 49+53 AND at a high threshold; 11+49 AND).  
-- **Store** false alarms were still on the order of **~10% of interactions** in the owner’s experience — consistent with **aggregation + domain shift + threshold**, not with “the curated test already is the store.”
+Typical training recipe you may change: **15–30 epochs**, Adam, learning rate **1e-3**, dropout ~0.1, batch 32–128, checkpoint chosen by **validation accuracy**. That selection rule is a poor proxy for low FP.
 
-Epochs in the experiment grid are typically **15–30**, Adam, learning rate often **1e-3**, dropout ~**0.1**, batch **32–128**, checkpoint often chosen by **validation accuracy** (a poor proxy for low FP). There is no universal early-stopping policy you must preserve.
-
-### 4.3 Ensembles already implemented
-
-Rules in the campaign evaluator: **AND, mean, cascade, majority** (often 2-of-3). Grids of thresholds from ~0.5 up to ~0.98. Preset triplets included mixes such as **(49, 53, 11)** and **(49, 50, 53)** — i.e. **GRU-family with conformer and dilated TCN**, not only clones.
-
-**Open design choice for you:** correlated TCN-GRU copies (48/49/50) vs **diverse** families (temporal conv vs attention vs graph). Correlated models make AND very conservative (recall dies). Diverse models can AND away different mistakes **or** AND away the true gesture if only one family sees it.
-
-### 4.4 Augmentation that exists today (do not confuse with the new request)
-
-Historical **mass augmentation** config:
-
-- Up to **15 fixed recipes** per clip (noise, mirror, small geometric ops).
-- Target on the order of **~100 000 training rows**.
-- Extra variants for some hard-negative categories and extra robbery variants.
-- Identity row not always counted inside the 15.
-
-**Owner’s new request (this is the policy to design, not the old 15):**
-
-- About **5 variants per real clip**.
-- The **class balance of real clips must be preserved** (or explicitly re-balanced). Five copies of every robbery and five copies of every negative keeps the prior; five copies only on the minority class changes it. Say which you want and why.
-- Augment **train only**. Val and test stay **real, unaugmented** clips.
-- Augmentations must be **label-preserving** for skeleton theft: horizontal mirror is usually OK; large time-warp may recreate the duration shortcut; noise that **creates** teleports larger than the sanity thresholds is harmful (you would train on samples production would reject).
-
-Propose the five ops (or a random subset of a library) and a **balance formula** (weights, sampler, or caps).
+Ensemble rules already implemented: **AND, mean, cascade, majority** (often 2-of-3). Preset triplets mixed families, for example (49, 53, 11) and (49, 50, 53). Correlated GRU copies make AND very conservative. Diverse families can cancel different mistakes or cancel the true gesture.
 
 ---
 
-## 5. Constraints the next campaign must respect
+## 6. Split and augmentation
 
-1. **Split by source clip (and ideally by filming session / video id if present in `meta.json`).** Augmented rows of the same clip must not cross the split. Random frame splits are forbidden.
-2. **Sanity on or off is an experimental factor**, default **on** for the run the owner wants, with one ablation **off** on a subset if cheap.
-3. **Same pose tensor family in train and in the reported test** (`poses_full` vs filtered `poses.npy`). Do not train on filtered and quote a test on full without saying so.
-4. **Do not select the decision threshold on the test set.** Sweep on val; report test once.
-5. **Report a curve:** recall vs FP rate, plus precision, at several thresholds — not a single accuracy.
-6. **Binary task** (robbery vs rest) is the deployment head. Multiclass can be an auxiliary run only if you justify it.
-7. GPU budget is modest (historically **2 jobs** on one GPU). A 60-model sweep is out of scope. Your shortlist must fit a **small** grid.
-8. Pose extractor for this disk set is **Triton YOLO-pose + tracker**, closer to production than an old Ultralytics-only dump, but **camera, crop, and tracker** can still differ. Mention residual domain gap; do not pretend filtering solves it.
+Split unit: **clip uid**, stratified by folder category. Augmented rows stay in train with their parent clip. A random split of frames or windows is forbidden.
 
----
+`suggest_split_ratios` depends on N:
 
-## 6. Failure modes you should design against
+| Usable clips N | Train | Val | Test |
+|----------------|------:|----:|-----:|
+| N < 200 | 60% | 20% | 20% |
+| 200 ≤ N < 2 000 | 70% | 15% | 15% |
+| 2 000 ≤ N < 20 000 | **75%** | **12.5%** | **12.5%** |
+| N ≥ 20 000 | 80% | 10% | 10% |
 
-| Mode | Mechanism | What to do in the recipe |
-|------|-----------|---------------------------|
-| Glitch ⇒ robbery | Teleport / swap inside positive clips | Sanity filter; do not augment noise above teleport thresholds |
-| Profile turn ⇒ robbery or ⇒ drop | Shoulder width collapses when the person turns to a cart | Profile grace; check recall on profile-heavy robbery clips |
-| Duration shortcut | `temporal_resize` of whole clip | Prefer native-rate windows **or** prove resize is harmless; do not mix both in one number |
-| Prior shift | Train prior 20–35% positive, store prior ≪ 1% | Thresholds and calibration for rare events; do not stop at argmax / 0.5 |
-| Aggregation | Many windows per session | Report a simulated session FP (`1-(1-p)^k`) and say which *k* you assumed |
-| Ensemble suicide | AND of correlated models | Prefer pairs with **measured disagreement** on false positives |
-| Ensemble suicide II | AND of models that only fire on different true gestures | Prefer mean or a 2-of-3 if AND kills recall below the floor you set |
-| Label noise | Own-phone “concealment” | Cannot be fixed by architecture; flag as a ceiling on precision |
-| Over-filtering | Sanity removes most real robberies | Cap: if category-6 pass rate collapses, loosen orientation **before** adding capacity |
+**N = 19 717 is just under 20 000**, so the default heuristic is **75 / 12.5 / 12.5**, not 80/10/10. The window-campaign config hardcodes **80/10/10**. The owner thinks of the campaign as 80/10/10. Pin one ratio and freeze it for every architecture.
 
----
+Order-of-magnitude if the 21.2% positive prior holds inside each split:
 
-## 7. Metrics (use these names)
+| Policy | Train clips (positives) | Val | Test |
+|--------|-------------------------|----:|-----:|
+| 80/10/10 | ~15 774 (~3 338) | ~1 972 (~417) | ~1 972 (~417) |
+| 75/12.5/12.5 | ~14 788 (~3 130) | ~2 465 (~522) | ~2 465 (~522) |
 
-**Clip test (frozen, unaugmented, sanity policy declared):**
+Tiny categories can land **zero** clips in val or test under stratification. Say how you protect them (drop, pool as “other negative,” or force one clip into val).
 
-- `support_pos`, `support_neg`
-- `recall` on positives (categories 6 and 14)
-- `fp_rate` = FP / negatives
-- `precision`, `f1`
-- Threshold **chosen on val** under an explicit constraint, e.g. **max FP rate subject to recall ≥ R** (propose R; do not silently use 0.5)
+**Augmentation the owner proposes:**
 
-**Session proxy (even if you only have clips):**
+- Train only: about **5** geometric variants per real training clip. You choose whether the original row is extra.
+- Val: real clips only. Epoch, threshold, and ensemble are chosen here.
+- Final test: real clips only. No augmentation, no threshold search, no second look after the number is quoted.
+- The old mass-augmentation run used **15** fixed recipes and aimed near **100 000** train rows, with extra variants for some negative categories and for robbery. That is not the proposal.
 
-- Assume *k* overlapping decisions per interaction (propose *k*, e.g. 3–8).
-- `session_fp ≈ 1 − (1 − fp_rate)^k` if decisions were independent — state that they are **not** independent, so this is an **upper-ish** illustration, not a store measurement.
+Five variants on ~15 800 train clips is on the order of **80 000–95 000** rows if the original is kept. Say whether that helps, whether category 6 should get fewer copies than scarce negatives, and whether the **first** sanity-on vs sanity-off run should have **augmentation off** so the two effects are not confounded.
 
-**Sanity diagnostics to publish with the dataset card:**
-
-- Pass/fail counts **by category**
-- Fail counts **by `fail_reason`**
-- Fraction of category 6 removed
-- A note that profile grace was on
-
-**Checkpoint selection:**
-
-- Do **not** pick the epoch by validation accuracy alone.
-- Prefer val **recall at a fixed FP budget**, or val utility you define. Say the rule in one sentence.
+Allowed op families in the current code: mirror, rotate, scale, shift, noise, speed. Reject any op that can create a joint jump larger than the sanity teleport thresholds. Those rows are samples production would drop.
 
 ---
 
-## 8. Owner’s intended campaign (starting point — you may rewrite it)
+## 7. How training is selected today, and why you may change it
 
-Treat this as the owner’s draft, not as gospel.
-
-1. Finish the full-data sanity preflight with **profile grace enabled**. Publish pass/fail by category.
-2. Build the training pool = quality OK **and** sanity pass.
-3. Stratified split by clip uid. Default code at N = 19 717 is **75/12.5/12.5**; the owner’s intent is **80/10/10**. Pin one (§2.3) and keep it frozen for every architecture.
-4. **Five augmentations per training clip only.** Val and the final test are unaugmented real clips. You may replace “always 5” if §9 Q5 says so.
-5. Train a **shortlist** of architectures (rewrite the 12 IDs if you want fewer, stronger runs): mix of temporal conv and at least one attention or graph model.
-6. Epochs: owner historically used ~**15–30**. You may change this. Recommend early stopping, LR schedule, and gradient clipping if you believe the old setup overfit or underfit.
-7. Ensemble **2 or 3** models. Owner is unsure whether members should be **similar** (48/49/50) or **different** (TCN-GRU + conformer + dilated TCN). Decide.
-8. Primary reported point: **high robbery recall**, **lowest FP** that still meets the recall floor you chose.
-9. Ablation: one strong architecture **without** sanity filter on the same split, to measure the FP change attributable to filtering.
-
-If you disagree with step 4 or 7, replace them and explain the cost.
+- Checkpoint: best **validation accuracy**. Replace this. Prefer validation **recall at a fixed FP budget**, or a utility you define in one sentence.
+- Thresholds: sweep on val from 0.50 to 0.98 (step 0.02) for probabilities, and a logit-margin sweep. **Do not tune on test.**
+- Ensemble grid: AND / mean / cascade / majority, including a high-threshold mean grid from 0.85 to 0.96. Easy to overfit the val set if you search hundreds of triplets. Cap the search and say how.
+- Report a curve, not one accuracy: recall, FP rate, precision, support, at the val-chosen threshold, then **once** on test.
+- Also report a session illustration `1 − (1 − p)^k` and state that windows are correlated.
 
 ---
 
-## 9. Questions you must answer (Q1–Q19)
+## 8. Questions you must answer
 
-**Q1. Sanity as a training filter.** Should every sanity fail be dropped, or only `track_teleport_step`, `limb_identity_swap`, and `keypoint_teleport_step`, while `torso_orientation_step` is kept when profile grace already passed? What fail rate on category 6 would make you **stop** and loosen the filter instead of training?
+Answer every question. If evidence is thin, state the assumption and give a conditional answer.
 
-**Q2. Profile grace.** Are `recover_frames ≈ 16` and `max anchor step ≈ 0.32 × torso` sensible at 12 Hz? What failure mode appears if grace is too loose (a real track switch that “recovers” shoulder width)?
+**Q1. Sanity specification (required).** The next version will train, validate, and test only on clips that pass §3.4. Say **accept** or **amend**. If you amend, give the new threshold and which real gesture you are trying to keep or reject (profile reach, back view, cart turn, true teleport). Category 6 now fails **9.2%** under this spec. Is that low enough to train?
 
-**Q3. Pose tensor.** Train on `poses_full.npy`, on filtered `poses.npy`, or on full poses with an explicit validity mask inside the network? Which matches production chunks?
+**Q2. Profile grace.** Are ~16 recovery frames and anchor step ≤ 0.32 × torso sensible at 12 Hz? What real track switch gets through if grace is too loose?
 
-**Q4. Time base.** For this next campaign, do you recommend (A) full-clip resample to 96, (B) native 96-frame / 8 s windows with a **window label policy** you specify, or (C) something else (e.g. 4 s, 6 s, multi-scale)? Given that a previous 8 s run **did not** beat full-clip ensembles on curated data, what single change would make a new window run informative rather than a repeat?
+**Q3. Pose tensor.** `poses_full.npy`, `poses.npy`, or full poses with the validity mask inside the network? Which matches production chunks?
 
-**Q5. Five variants — do this, or don’t (required).** The owner’s proposal is **5 geometric variants per real training clip**, original clip kept, **val and final test never augmented**. Answer all of the following, with one recommended policy at the end:
+**Q4. Time base.** (A) full-clip resample to 96, (B) native 96-frame / 8 s windows with a window label policy you specify, or (C) something else. A previous 8 s run did not beat full-clip ensembles on curated data. What single change would make a new window run informative?
 
-- Is 5 a good default, too many, or too few once sanity has already removed glitches?
-- Should the multiplier be **the same for every category**, or higher for scarce ids and lower for category 6 (see Q17)?
-- Name the ops you would allow. Reject any op that can **manufacture a teleport** larger than the sanity thresholds (those rows would be samples production drops).
-- Is horizontal mirror safe when the label is only “robbery”, not “left hand”?
-- Should the **first** campaign train **without** augmentation so sanity-on vs sanity-off is not confounded, and only turn 5× on after that?
+**Q5. Five variants (required).** Is 5 right, too many, or too few after sanity? Same multiplier for every category, or fewer copies of category 6? Which ops? Is mirror safe? Should the first sanity ablation be **unaugmented**?
 
-**Q6. Class balance (required).** After sanity the usable set is **19 717** clips, of which **4 173 are positive (21.2%)** and **3 808 of those are category 6**. The split above **preserves that prior** inside train, val, and test. Say whether training should keep it, or rebalance (loss weight, sampler `positive_share`, or subsampling). A target like “one positive per four negatives” changes the train prior without changing val/test — say if you want that. How do you stop a 0.5 threshold being meaningless when the store prior is ≪ 1%? Give one number: the train positive share you would actually use.
+**Q6. Class balance (required).** Usable prior is **21.2%** positive, and the split preserves it. Keep it, reweight, or subsample? Give the **one** train positive share you would use. How do you stop a 0.5 threshold being meaningless at a store prior ≪ 1%?
 
-**Q7. Architectures.** Keep, drop, or replace each family: TCN, dilated TCN, residual TCN, TCN-LSTM, TCN-GRU, joint attention, conformer, multi-stage TCN, ST-GCN / skeleton graph, 1D CNN, pure Transformer. Give a **shortlist of ≤10 training runs** (architecture + seq_len + epochs + early stop). Justify diversity vs a tight TCN-GRU cluster.
+**Q7. Architectures already in the catalog.** Keep, drop, or replace: TCN, dilated TCN, residual TCN, TCN-LSTM, TCN-GRU, joint attention, conformer, multi-stage TCN. Shortlist of **≤ 10 runs** with `seq_len`, epochs, early stop. Justify diversity versus three TCN-GRU copies.
 
-**Q8. New architectures (required).** The owner wants architectures they have **not** already run, not a reshuffle of TCN-GRU 48/49/50. Name up to **five** families outside the current shortlist (graph conv on 8 joints, a small modern temporal model, two-stream position+velocity with a consistent velocity definition, or others you justify). Mark each **try now / later / never** for an 8-joint upper body and a small GPU (about two jobs at a time). Say what you would **drop** from the existing 12 to make room. Do not answer “keep the same 12.”
+**Q8. New architectures (required).** Name up to five families **not** in §5 (graph conv on 8 joints, a small modern temporal model, two-stream position+velocity with velocity defined **after** any resize, or others you justify). Mark each **try now / later / never** for this GPU budget (about two jobs at a time). Say what you drop from the 12 to make room. “Keep the same 12” is not an answer.
 
-**Q9. Epochs and optimization.** The grid used ~15–30 epochs, lr 1e-3, select-by-accuracy. What schedule, weight decay, grad clip, and epoch budget do you want? When is 30 epochs too many for this dataset size after 5× augmentation?
+**Q9. Epochs and optimization.** The grid used ~15–30 epochs, lr 1e-3, select-by-accuracy. What schedule, weight decay, grad clip, and epoch budget? When is 30 epochs too many after 5× augmentation on ~15 000 real train clips?
 
-**Q10. Ensembles.** Similar vs different members. For the product goal (high recall, then min FP), rank **mean**, **AND**, **2-of-3 majority**, and **cascade**. Give a default pair or triplet and a threshold **policy** (not a single magic number). How many seeds per architecture (1 vs 3)?
+**Q10. Ensembles.** Similar vs different members. Rank mean, AND, 2-of-3, cascade for “high recall, then min FP.” Default pair or triplet and a threshold **policy**. How many seeds (1 vs 3)?
 
-**Q11. Calibration.** Temperature scaling or isotonic regression on val — worth it before ensembling scores that live on different ranges?
+**Q11. Calibration.** Temperature scaling on val before ensembling scores that live on different ranges: yes or no?
 
-**Q12. Hard negatives.** After sanity, is the next FP lever **architecture** or **mining store false alarms** (clips the current ensemble fires on)? How many such clips would change your plan?
+**Q12. Hard negatives.** After sanity, is the next FP lever architecture or mining store false alarms? How many such clips would change the plan?
 
-**Q13. Evaluation leakage.** List three concrete ways this project could fool itself (threshold on test, aug in val, split by window instead of clip, tuning sanity thresholds on the test store week). 
+**Q13. Leakage.** Three concrete ways this project could fool itself.
 
-**Q14. Recall floor.** Propose numeric floors for a **research** operating point and a **deploy** operating point (recall and max clip FP, plus the session translation). The config’s 0.01% FP target is not mandatory if you show it is below the label-noise floor.
+**Q14. Operating points.** A research point and a deploy point: recall floor, max clip FP, and the session translation. You may reject the 0.01% clip-FP target if it sits below the label-noise floor.
 
-**Q15. Ablations (minimum set).** Which three ablations are mandatory before a week-long sweep, and which are waste?
+**Q15. Ablations.** Three mandatory ablations before a long sweep, and what is a waste of GPU.
 
-**Q16. What would change your mind?** If the sanity-on vs sanity-off ablation shows **no FP drop at fixed recall**, what is the next hypothesis (label noise, window mismatch, camera domain, threshold aggregation)?
+**Q16. Falsifier.** If sanity-on vs sanity-off shows no FP drop at fixed recall, what is the next hypothesis?
 
-**Q17. Category mix (required).** Using the table in §2.2, is this distribution a good training prior? In particular: category 6 is **3 808 / 19 717 ≈ 19%** of usable clips and **91%** of positives, many of them staged aisle robberies. Should the owner **subsample category 6** (and to what fraction), **leave it**, or **collect or upweight** other categories? Call out categories that are too small to learn (8, 10, 11, 12) and categories with a high fail rate that may be glitch-heavy rather than “hard negatives” (7 at 48% fail, 3 at 26%, 5 at 20% with 1 126 fails). Give one concrete sampling recipe (clips per category in train, or weights) and say what happens to robbery recall if category 6 is cut in half.
+**Q17. Category mix (required).** Is §3.2 a good prior? Should category 6 be subsampled, and to what fraction? What happens to robbery recall if it is cut in half? Which negative ids should be expanded, dropped, or upweighted? One concrete sampling recipe.
 
-**Q18. Architectures again, as a decision.** After Q7 and Q8, write the **exact list of runs** you want in the next campaign (name, why it is there, epochs, whether it is a new family). Separate “must train” from “only if the first wave looks stuck.” Similar copies (48 vs 49 vs 50) need a one-line justification or they are cut.
+**Q18. The run list (required).** Exact campaigns: cell (§4), architecture, epochs, seed count. Split “must train” from “only if the first wave is stuck.” Copies 48 vs 49 vs 50 need a reason or they are cut.
 
-**Q19. What else (required).** After Q1–Q18, add whatever else you believe would improve this model and was not asked. Use three short lists:
+**Q19. Binary cells (required).** For `bin_full`, `bin_full_hardened`, `bin_filtered`, `bin_filtered_hardened`: run, drop, or fix the inconsistency (hardened+full keeps tiny categories; hardened+filtered drops them). Name any **missing** cell (sanity ablation, native window, redefined hardening). Say what a cell is not allowed to change at the same time as another factor.
 
-- **Recommendations** you would make even though the brief did not ask (data, labels, split, loss, threshold, ensemble, evaluation, production mismatch). Each one: what to do, why, and what evidence would show it was wrong.
-- **Questions the owner should answer** before or during the campaign, but only ones whose answer would change the recipe. Skip questions you can already resolve from this document.
-- **What you would not spend time on.**
+**Q20. Anything else (required).** Three short lists, no padding:
 
-If you have nothing to add, say so in one line and why the brief already covers it. Do not pad.
+- Recommendations the brief did not ask for. Each: what, why, what evidence would show it was wrong.
+- Questions the owner should still answer, only if the answer changes the recipe.
+- What you would not spend time on.
+
+If a list is empty, say so in one line.
 
 ---
 
-## 10. Non-goals
+## 9. Non-goals
 
-- Do not redesign the camera tracker, Triton models, or the HAR second stage.
-- Do not propose training on RGB pixels.
-- Do not propose a 50-architecture grid.
-- Do not claim a store FP rate you cannot compute from the numbers in this brief; you may **bound** it.
-- Do not recommend deleting category 6. You may recommend **subsampling** it if §2.2 shows it dominates the positive class. Staged aisle clips are valid positives; geometric validity is a separate issue and is already applied.
-
----
-
-## 11. Glossary
-
-| Term | Meaning |
-|------|---------|
-| Clip | One labeled exported folder with pose arrays for a primary user. |
-| Category 6 / 14 | Positive robbery / concealment labels in the binary task. |
-| Sanity | Geometric stability gate (`sanity_pose`), not a theft classifier. |
-| Profile grace | Do not fail a short front–side–front shoulder collapse if the body anchor does not teleport and width recovers. |
-| Full-clip model | Whole clip resampled to a fixed `seq_len`. |
-| Window model | Fixed-duration slice at native frame rate, closer to production buffers. |
-| Ensemble AND | Alarm only if every member exceeds its threshold (low FP, fragile recall). |
-| Ensemble mean | Average scores, one threshold (softer). |
-| Session / interaction | Store unit: one customer visit, many windows. |
+- Do not redesign the tracker, Triton pose model, or the HAR second stage.
+- Do not propose RGB training.
+- Do not propose a 50-architecture or 4-cell × 12-model grid.
+- Do not recommend deleting category 6. Subsampling is allowed.
+- Do not quote a store FP rate you cannot compute. You may bound it.
+- Do not revive multiclass.
 
 ---
 
-## 12. Facts you must not “correct” without saying you are assuming
+## 10. Facts you must not “correct” without saying you are assuming
 
-- Final usable pool (3 Dec 2026 preflight): **19 717 sanity PASS** out of **23 737** quality-OK clips (**16.94%** fail). Category 6: **3 808 pass / 384 fail**. Category 14: **365 pass / 36 fail**. Positives combined: **4 173** (**21.2%** of usable clips). See §2.2 for every category.
-- Old sanity, before profile grace and the relaxed limb-swap rule: on the order of **half** the candidates failed, and about **42%** of category 6. Do not cite those rates as the current filter.
-- Strong historical models were **temporal conv + recurrent hybrids** (especially TCN-GRU **48/49**) plus a **conformer-like 53** in ensembles.
-- Split unit is the **clip uid**, stratified by folder category. At N = 19 717 the code heuristic is **75% / 12.5% / 12.5%** because N &lt; 20 000. The owner’s intent, and the window-campaign config, is **80/10/10**. Val and test are **real clips only**.
-- Historical mass aug was **~15 recipes**. **Five variants, train only**, is the new ask. You may reject it.
-- Production buffer is **short and fixed**; full-clip resampling is a known scientific risk.
-- Store FP has been **much more painful** than the best curated-clip ensemble numbers.
+- Usable pool: **19 717 sanity PASS** / **23 737** quality-OK / **16.94%** fail. Category 6: **3 808 pass / 384 fail**. Category 14: **365 pass / 36 fail**. Positives: **4 173 (21.2%)**.
+- The strict filter’s ~50% fail rate and category 6’s ~42% fail rate are **obsolete**.
+- Split unit is the clip uid. At this N the code heuristic is **75/12.5/12.5** unless pinned. Owner intent is **80/10/10**.
+- Five train-only variants is the proposal. Fifteen was the old mass augmentation.
+- Strong historical models were TCN-GRU **48/49**, often ensembled with conformer-like **53**.
+- Production buffers are short and fixed. Full-clip resampling is a known risk.
+- Multiclass is cancelled.
 
-End of brief.
+---
+
+## 11. What you must write back
+
+Write **one Markdown file in English**. Suggested name: `EXPERT_RESPONSE_SANITY_BINARY_CAMPAIGN.md`.
+
+The file is the whole answer. Do not wrap it in a chatty preamble and do not ask the owner what to do next. Use these sections, in this order:
+
+1. **Executive summary** (at most 12 bullets). What to train, what not to train, expected direction of recall and false positives.
+2. **Answers to Q1–Q20.** One heading per question. No skipped numbers.
+3. **Campaign you would actually run.** A table or numbered list: cell, architecture, `seq_len`, epochs, early-stopping rule, augmentation (on/off, how many, which classes), split ratios pinned, seeds. A separate **do-not-run** list (multiclass, cells, architectures, augmentations).
+4. **What you would change** relative to today: the sanity specification in §3.4 (accept or amend), checkpoint metric, threshold protocol, ensemble rule, class balance, category-6 sampling, pose source. Each change in one or two sentences with the reason.
+5. **Execution plan.** Order of runs for about six weeks on one GPU with two jobs at a time. Mark each step S/M/L. Name the metric that **stops** the plan.
+6. **Acceptance.** How the owner knows it worked, in curated-clip units **and** in a session/interaction illustration. Include the sanity-on vs sanity-off comparison.
+7. **Risks and assumptions.** What would make this advice wrong.
+
+Be specific. Prefer fewer runs that answer a question over a grid that confounds sanity, pose source, hardening, and augmentation in the same step.
