@@ -2,6 +2,8 @@ Imagine you are a senior expert in machine learning, deep learning, and pose tra
 
 The owner will only say “read the file.” Everything you need is below. Do not ask what they want you to do. The required output is specified again at the end of this file: one Markdown document in English.
 
+**How to work.** Take as long as you need. Time is not a constraint; a coherent optimum is. Do not invent a number, a path, a result, or a paper you have not checked against this file. Before you keep a proposal, check it against the rest of the recipe: the label, the sanity gate, the 12 fps / 96-frame production path, the 75% recall floor, the split, and the augmentation. If two recommendations contradict each other, drop one and say which. A shorter answer that is internally consistent beats a long one that is not.
+
 ---
 
 # Kanvis Stage-1 — sanity-filtered binary training, cells, architectures, ensembles
@@ -44,7 +46,7 @@ What you must decide (the rest of this file is the evidence):
 | Store load | ~1000 interactions/day, one store, several cameras | session / interaction |
 | Working FP budget while iterating | on the order of ~10 false sessions / 1000 | session |
 | Aspirational FP | a few false alarms / 1000 interactions | session |
-| Owner preference | High robbery recall first, then minimum FP. A point with recall ~50% and almost no daily FP can beat recall ~75% with several FP/day. Propose an operating curve. |
+| Owner preference | **Recall floor 75%** (3 of 4 thefts), then the lowest FP you can hold above that floor. A point at 20% recall is not useful even at a tiny FP, unless the only missing piece is more robbery clips (they can add on the order of 10 000 and retrain). |
 | Old campaign config | `target_recall_pct: 60`, `target_fp_rate_pct: 0.01` | **clip**. Treat 0.01% FP as aspiration, not a number already achieved. |
 
 **Aggregation.** If each interaction contains about *k* overlapping decisions with per-decision FP rate *p*, session FP is about `1 − (1 − p)^k`. A curated per-clip FP of ~2% can look like ~10% of sessions. Decisions are correlated, so this is an upper illustration, not a store measurement. State the *k* you assume.
@@ -56,6 +58,28 @@ What you must decide (the rest of this file is the evidence):
 - One label per clip. The label does not mark the frame of the gesture.
 - Category 6 includes concealment-like motion. Some clips are not theft of store goods (own phone, own item). Skeleton XY cannot see object ownership. That is a precision ceiling.
 - Many category-6 clips were filmed on purpose in an aisle (one person, planned). They are valid positives. Do not drop the class because it was staged. You may **subsample** it.
+
+Folder ids, in the owner’s words. Do not rename them.
+
+| Id | What the clip shows | Binary label |
+|----|---------------------|--------------|
+| 0 | Walks the aisle, does not stop to look or buy | negative |
+| 1 | Walks the aisle, stops to look, does not buy | negative |
+| 2 | Stops, picks a product up, looks at it, puts it back | negative |
+| 3 | Picks a product and puts it in the basket, cart, or bag | negative |
+| 4 | Picks a product and carries it in the hands / on the body | negative |
+| 5 | Walks the aisle without stopping to look or buy, but is already carrying objects | negative |
+| **6** | **Picks a product and conceals it (theft)** | **positive** |
+| 7 | Employee restocking shelves | negative |
+| 8 | The person who picks the product is not the person who pays | negative |
+| 9 | Stops to look, does not buy, but is already carrying objects | negative |
+| 10 | Employees handing objects to each other | negative |
+| 11 | Customer consumes a product and leaves it behind at some point | negative |
+| 12 | Customer consumes a product and keeps it the whole time | negative |
+| 13 | Employee cleaning | negative |
+| **14** | **Puts an object into a bag.** Treated as robbery today | **positive** |
+
+2, 3, 4, and 14 are the negatives and the second positive that look most like 6: hands interact with a product. 7, 10, and 13 are staff, not shoppers. 8, 11, and 12 are rare. 0 and 5 are the large “just walking” bins (5 is the biggest folder).
 
 ### 2.3 Directory layout of one clip
 
@@ -96,7 +120,11 @@ What the training dataset does after load (legacy and current campaign):
 4. `temporal_resize` to a fixed `seq_len` (64 or 96 depending on the experiment). Longer clips are subsampled with `linspace`. Shorter clips are padded by **repeating the last frame**.
 5. Joints are flattened to one feature vector per frame.
 
-Production does **not** do step 4 on a whole labeled clip. It scores a **fixed buffer**, historically **8 s at ~12 Hz → 96 frames**, stride often **4 s** (50% overlap). A 4 s theft and a 20 s browse become the same tensor under full-clip training. Duration can leak into the label. An 8 s window campaign on the same curated clips **did not beat** the full-clip ensembles on the published curated metrics (window FP several times higher at similar recall). Do not propose “just train 8 s windows again” unless you name the single change that makes the new run informative (label policy, negatives, sanity, no resample).
+**Production scoring today.** The live model is not applied to the whole clip. It is applied to a **96-frame** tensor (about 8 s at 12 Hz). The deployed checkpoints were **trained** by resampling the whole labeled clip to 96 frames (`temporal_resize`), then the same resize is applied to each production buffer. A 4 s theft and a 20 s browse become the same length in training. Duration can leak into the label.
+
+**Frame rate.** This `data_result` is supposed to be **12 fps**, which is what production uses. If a clip is not 12 fps, do not leave it mixed in. Propose a resample to 12 fps (and say what that does to the sanity thresholds, which are defined per frame, not per second).
+
+**Training on native 96-frame slices was already tried, and it was worse.** Campaign `win_bin_full_baseline` cut the same curated clips into 96-frame windows at 12 Hz, stride 48 (50% overlap), and trained the same families. At matched recall, false-positive rates were several times the full-clip campaign. Details and the deployed pair are in §5.1. Do not propose “just train 8 s windows again” unless you name the single change that makes the new run a different experiment (label policy, store negatives, sanity, no second resample).
 
 ---
 
@@ -129,7 +157,7 @@ History, so you do not quote the old rates as current: a strict filter failed on
 
 ### 3.2 Category table
 
-Binary positive = **6 or 14**. Do not invent names for the other ids.
+Binary positive = **6 or 14**. Names are in §2.2.
 
 | Category | Clip dirs | Sanity fail | Sanity pass | Fail % of evaluated |
 |---------:|----------:|------------:|------------:|--------------------:|
@@ -270,7 +298,46 @@ Shortlist kept in November 2026 after a binary-full validation (ids are catalog 
 
 Dropped earlier as a weak tail, not because F1 fell below ~69 on that val: some plain TCNs, one dilated TCN, some transformers, a conformer-lite, one multi-stage TCN.
 
-Often-cited deployed pair: **48 and 49** (TCN-GRU), combined by mean or AND. On one curated full-clip test, strong single models sat near **80% recall** and about **2–3% FP** on curated negatives. Ensembles inside a ≥66% recall band reached **well under 1% clip FP** on that same curated test. Store false alarms were still on the order of **~10% of interactions**. Do not treat the curated number as the store number.
+### 5.1 What is deployed, and what the 96-frame training run did
+
+Campaign `campaign_20261103_230735`, cell `bin_full`. Both checkpoints are `PoseTCNGRUClassifier`, `seq_len=96`. They are **not** the same graph.
+
+| | 48 | 49 |
+|--|----|----|
+| Family | `tcn_gru` | `tcn_gru` |
+| TCN layers | **2** | **3** |
+| TCN hidden | 128 | 128 |
+| GRU layers / hidden | 1 / 128 | 1 / 128 |
+| Dropout | 0.2 | 0.25 |
+
+**Deployed rule:** `robbery_score = (P48 + P49) / 2`, alarm if score ≥ **0.50**. Preprocess on the 96-frame buffer: `valid_mask` if present, NaN→0, normalize, `add_velocity`, `temporal_resize` to 96.
+
+Held-out **full-clip** test (about 461 positives / 1 918 negatives; support is the audit’s, do not recompute it):
+
+| Model or pair | Rule | Recall | FP rate |
+|---------------|------|--------|---------|
+| 48 | threshold 0.50 | 80.5% | 2.92% (56 / 1 918) |
+| 49 | threshold 0.52 | 80.7% | 2.55% (49 / 1 918) |
+| **48+49 mean** | **0.50 / 0.50** | **81.8%** | **2.19%** |
+| 48+49 mean | 0.80 / 0.80 | 72.2% | 1.15% |
+| 49+53 mean | 0.50 / 0.50 | 84.6% | 2.09% |
+| 49+53 AND | 0.92 / 0.92 | 67.2% | 0.47% |
+| 11+49 AND | 0.86 / 0.86 | 66.4% | 0.31% |
+
+The low-FP AND points sit **under the new recall floor of 75%** (§8). They are evidence that FP can be pushed down, not candidates to deploy. Val reference for the deployed pair: mean 48+49 @ 0.50 on `bin_full` val was about **F1 86.3%**, **recall 82.4%**. Store alarms were still on the order of **~10% of interactions**. Curated clip FP is not store FP.
+
+**Same families, trained and tested on native 96-frame windows** (8 s, stride 4 s) instead of a resampled full clip:
+
+| Model or pair | Full clip | 8 s window |
+|---------------|-----------|------------|
+| 49 @ ~0.50 | recall 80.7%, FP **2.6%** | recall 80.7%, FP **11.9%** (~4.7×) |
+| 48 @ 0.50 | recall 80.5%, FP **2.9%** | recall 76.6%, FP **11.0%** |
+| 48+49 mean @ 0.50 | recall 81.8%, FP **2.2%** | recall 79.1%, FP **10.9%** |
+| 49+53 AND, recall near 67% | FP **0.47%** @ 0.92 | FP **5.3%** @ 0.50 |
+
+Other families in that window run (53 conformer-lite, 57 ms-tcn, 13 res-tcn, 11 dilated TCN) showed the same pattern: higher FP at matched recall. Pushing the window threshold until FP looked like the clip campaign dropped recall to about **40%**.
+
+**Recall floor for the next campaign, owner’s words.** Minimum **75%** robbery recall: at least 3 of 4 thefts. Below that, a false-positive rate of 0.0001 is **not** a success. The only exception you may argue is: recall is low **because there are not enough robbery clips**, and more staged robberies would raise it without a new method. The owner can record on the order of **10 000 extra category-6 clips** and retrain. If that is not your reason, do not recommend an operating point under 75%.
 
 Typical training recipe you may change: **15–30 epochs**, Adam, learning rate **1e-3**, dropout ~0.1, batch 32–128, checkpoint chosen by **validation accuracy**. That selection rule is a poor proxy for low FP.
 
@@ -281,6 +348,8 @@ Ensemble rules already implemented: **AND, mean, cascade, majority** (often 2-of
 ## 6. Split and augmentation
 
 Split unit: **clip uid**, stratified by folder category. Augmented rows stay in train with their parent clip. A random split of frames or windows is forbidden.
+
+**Same source video, several clips.** A person can walk the aisle (category 0, ~6 s), then stop and conceal (category 6), then walk on (category 0 again). Those are **three independently cut clips**. Each `.npy` and each video file contains only that action, not the neighbouring ones. The owner’s decision: **do not** glue them back by source-video id. A clip-level split is the intended unit. The residual risk you may still mention, without overturning this, is that the same person and the same camera can appear in train and in test as different actions. That is accepted.
 
 `suggest_split_ratios` depends on N:
 
@@ -391,7 +460,7 @@ Answer every question. If evidence is thin, state the assumption and give a cond
 
 **Q13. Leakage.** Three concrete ways this project could fool itself.
 
-**Q14. Operating points.** A research point and a deploy point: recall floor, max clip FP, and the session translation. You may reject the 0.01% clip-FP target if it sits below the label-noise floor.
+**Q14. Operating points.** The floor is **75% recall**. Give a research point and a deploy point at or above it, with max clip FP and the session translation. A point under 75% is allowed only if you claim more robbery clips (the owner can add on the order of 10 000) would lift it, and you say how many. You may reject the old 0.01% clip-FP target if it sits below the label-noise floor or below 75% recall.
 
 **Q15. Ablations.** Three mandatory ablations before a long sweep, and what is a waste of GPU.
 
@@ -435,6 +504,10 @@ If a list is empty, say so in one line.
 - Strong historical models were TCN-GRU **48/49**, often ensembled with conformer-like **53**.
 - Production buffers are short and fixed. Full-clip resampling is a known risk.
 - Multiclass is cancelled.
+- Category names are the table in §2.2. Category 14 is “object into a bag” and is a positive. Categories 2, 3, and 4 are the look-alike negatives.
+- Split stays at **clip** level even when several clips were cut from one recording. Each file contains only its own action.
+- Production scores **96-frame** buffers with **48+49 mean @ 0.50**. Native 96-frame **training** raised FP about 4–5× at the same recall (§5.1).
+- Recall floor for the next campaign is **75%**. Data are **12 fps**; if a clip is not, resample to 12 fps rather than mixing rates.
 - **Sanity is not in the current training loop.** The next version is proposed to gate every real clip and every synthetic on §3.4.
 - **Skeleton smoothing is not in the current training loop.** It is an optional preprocess from HAR_v2 (§7), offline only.
 
@@ -444,7 +517,7 @@ If a list is empty, say so in one line.
 
 Write **one Markdown file in English**. Suggested name: `EXPERT_RESPONSE_SANITY_BINARY_CAMPAIGN.md`.
 
-The file is the whole answer. Do not wrap it in a chatty preamble and do not ask the owner what to do next. Use these sections, in this order:
+The file is the whole answer. Do not wrap it in a chatty preamble and do not ask the owner what to do next. Before you write it, re-read your own draft against §1–§11 and remove anything you cannot tie to a number or a decision in this brief. Use these sections, in this order:
 
 1. **Executive summary** (at most 12 bullets). What to train, what not to train, expected direction of recall and false positives.
 2. **Answers to Q1–Q21.** One heading per question. No skipped numbers.
