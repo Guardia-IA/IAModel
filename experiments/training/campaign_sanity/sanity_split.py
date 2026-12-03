@@ -22,6 +22,9 @@ import numpy as np
 CAMPAIGN_DIR = Path(__file__).resolve().parent
 IAMODEL_DIR = CAMPAIGN_DIR.parents[2]
 SANITY_DIR = IAMODEL_DIR / "sanity"
+# El fps de meta.json es el de la cámara. No descarta clips: el train
+# reescala el clip entero a 96 frames, igual que la campaña de 48 y 49.
+SPLIT_POLICY = "pose_v1_keep_any_fps"
 
 
 def _load_sanity():
@@ -124,12 +127,12 @@ def _evaluate_uids(uids: List[str], roots: List[Path], fps_target: float, fps_to
         path = _resolve_npy(uid, roots)
         category = _category_of(uid)
         fps = _read_fps(path) if path is not None else None
-        fps_ok = True
-        if fps is not None and abs(fps - fps_target) / fps_target > fps_tol:
-            fps_ok = False
+        fps_near_target = (
+            fps is not None and abs(fps - fps_target) / fps_target <= fps_tol
+        )
         passed = False
         reason = "missing_npy"
-        if path is not None and fps_ok:
+        if path is not None:
             try:
                 poses = np.load(path)
                 ok, meta = evaluate_sanity_pose(poses, config=config)
@@ -138,25 +141,30 @@ def _evaluate_uids(uids: List[str], roots: List[Path], fps_target: float, fps_to
             except Exception as exc:
                 passed = False
                 reason = f"load_error:{type(exc).__name__}"
-        elif not fps_ok:
-            reason = "fps_not_12"
         if reason:
             reasons[reason] += 1
         records.append(
             {
                 "uid": uid,
                 "category": category,
-                "sanity_pass": bool(passed) and fps_ok,
+                "sanity_pass": bool(passed),
                 "fail_reason": reason,
                 "fps": fps,
-                "fps_ok": fps_ok,
+                "fps_near_12": fps_near_target,
             }
         )
+    off_fps = sum(1 for r in records if r.get("fps") is not None and not r.get("fps_near_12"))
+    no_fps = sum(1 for r in records if r.get("fps") is None)
     print(
         "  [sanity] pass="
         f"{sum(1 for r in records if r['sanity_pass'])} "
         f"fail={sum(1 for r in records if not r['sanity_pass'])} "
         f"razones={dict(reasons)}",
+        flush=True,
+    )
+    print(
+        f"  [sanity] meta.json con fps distinto de {fps_target:g}: {off_fps}. "
+        f"Sin fps: {no_fps}. No se descarta ninguno por fps.",
         flush=True,
     )
     return records
@@ -271,9 +279,14 @@ def apply_sanity_split(plan: Dict[str, Any], config: Dict[str, Any], *, manifest
     if manifest_path.is_file():
         try:
             loaded = json.loads(manifest_path.read_text(encoding="utf-8"))
-            if loaded.get("uid_set_hash") == digest:
+            if loaded.get("uid_set_hash") == digest and loaded.get("policy") == SPLIT_POLICY:
                 master = loaded
                 print(f"  [sanity] manifiesto reutilizado: {manifest_path}")
+            elif loaded.get("uid_set_hash") == digest:
+                print(
+                    "  [sanity] manifiesto viejo ignorado "
+                    f"(política {loaded.get('policy')!r} ≠ {SPLIT_POLICY}). Se recalcula."
+                )
         except (OSError, json.JSONDecodeError):
             master = None
     if master is None:
@@ -284,7 +297,7 @@ def apply_sanity_split(plan: Dict[str, Any], config: Dict[str, Any], *, manifest
             fps_target=float(sanity.get("fps_target", 12.0)),
             fps_tol=float(sanity.get("fps_tolerance", 0.05)),
         )
-        usable = [r for r in records if r.get("fps_ok", True)]
+        usable = list(records)
         ratios = sanity.get("split_ratios") or {}
         assigned = _assign(
             usable,
@@ -305,6 +318,7 @@ def apply_sanity_split(plan: Dict[str, Any], config: Dict[str, Any], *, manifest
             print(f"  [sanity] AVISO: fallos {n_fail} (preflight del 3 dic: {ref_fail}).")
         master = {
             "version": str(sanity.get("version", "v1")),
+            "policy": SPLIT_POLICY,
             "uid_set_hash": digest,
             "n_pass": n_pass,
             "n_fail": n_fail,
