@@ -19,17 +19,20 @@ Re-extracción previa (no llama a Triton):
 Lista FAIL (CSV de export_sanity_fail_sample_csv.py):
   python3 -u scripts/c1_pose_debug_viewer.py \\
     --playlist-csv ../../sanity/sanity_fail_sample_100.csv --skip-extract
-  # Atajos: P / N = clip anterior / siguiente · Q = salir
+  # Atajos: Espacio = play/pausa · P/N = clip · F = ir al frame FAIL · Q = salir
 """
 from __future__ import annotations
 
 import argparse
 import csv
+import importlib.util
 import json
 import os
 import subprocess
 import sys
+import types
 from pathlib import Path
+from typing import Any
 
 import cv2
 import numpy as np
@@ -38,6 +41,27 @@ from PIL import Image, ImageDraw, ImageFont
 PKG = Path(__file__).resolve().parents[1]
 IAMODEL_SANITY = PKG.parents[1] / "sanity"
 REPO_ROOT = PKG.parents[2]
+
+# Umbrales por defecto (sanity_pose.SanityPoseConfig).
+CFG_TELEPORT_TORSO = 0.45
+CFG_KP_STEP = 0.38
+CFG_SWR_STEP = 0.25
+CFG_SH_ANGLE = 40.0
+CFG_WARMUP_MIN = 4
+
+FLAG_LABELS_ES = {
+    "track_teleport_step": "salto cadera/hombro (track teleport)",
+    "keypoint_teleport_step": "teleport articulación",
+    "torso_orientation_step": "giro torso / hombros",
+    "limb_identity_swap": "brazos intercambiados",
+    "incomplete_skeleton": "esqueleto incompleto",
+    "vm_false": "valid_mask=false",
+    "low_joints": "pocos joints visibles",
+    "shoulder_collapse_expand": "hombros colapsan y expanden",
+    "shoulder_width_step": "salto ancho hombros",
+    "shoulder_angle_step": "salto ángulo hombros",
+    "limb_swap_frame": "swap L/R (muñeca al hombro contrario)",
+}
 
 JOINT_NAMES = (
     "L_shoulder",
@@ -55,6 +79,115 @@ DISPLAY_W, DISPLAY_H = 960, 540
 
 def _log(msg: str) -> None:
     print(msg, flush=True)
+
+
+def _load_sanity_evaluator() -> Any | None:
+    """Carga evaluate_sanity_pose (mismo stub que preflight)."""
+    try:
+        pilot_path = IAMODEL_SANITY / "pilot_p1_stems.py"
+        sanity_path = IAMODEL_SANITY / "sanity_pose.py"
+        if not pilot_path.is_file() or not sanity_path.is_file():
+            return None
+        app = types.ModuleType("app")
+        app.application = types.ModuleType("app.application")
+        sys.modules.setdefault("app", app)
+        sys.modules.setdefault("app.application", app.application)
+        spec_p = importlib.util.spec_from_file_location(
+            "app.application.pilot_p1_stems", pilot_path
+        )
+        pilot_mod = importlib.util.module_from_spec(spec_p)
+        sys.modules["app.application.pilot_p1_stems"] = pilot_mod
+        assert spec_p.loader is not None
+        spec_p.loader.exec_module(pilot_mod)
+        spec_s = importlib.util.spec_from_file_location("sanity_pose", sanity_path)
+        sanity_mod = importlib.util.module_from_spec(spec_s)
+        sys.modules["sanity_pose"] = sanity_mod
+        assert spec_s.loader is not None
+        spec_s.loader.exec_module(sanity_mod)
+        return sanity_mod.evaluate_sanity_pose
+    except Exception as exc:
+        _log(f"[sanity] no se pudo cargar evaluate_sanity_pose: {exc}")
+        return None
+
+
+def _evaluate_clip_sanity(poses: np.ndarray) -> tuple[bool | None, dict[str, Any]]:
+    fn = _load_sanity_evaluator()
+    if fn is None:
+        return None, {}
+    try:
+        return fn(poses)
+    except Exception as exc:
+        _log(f"[sanity] evaluate error: {exc}")
+        return None, {}
+
+
+def _culprit_frames_from_meta(smeta: dict[str, Any]) -> dict[int, list[str]]:
+    """Frame → motivos según metadatos de sanity_pose (frame del pico / primer fallo)."""
+    out: dict[int, list[str]] = {}
+    if not smeta:
+        return out
+
+    def add(frame: Any, label: str) -> None:
+        try:
+            fi = int(frame)
+        except (TypeError, ValueError):
+            return
+        if fi < 0:
+            return
+        out.setdefault(fi, [])
+        if label not in out[fi]:
+            out[fi].append(label)
+
+    fr = smeta.get("fail_reason")
+    if fr:
+        mapping: list[tuple[str, str]] = [
+            ("max_anchor_step_frame", "track_teleport_step"),
+            ("max_keypoint_step_frame", "keypoint_teleport_step"),
+            ("max_shoulder_width_ratio_step_frame", "shoulder_width_step"),
+            ("shoulder_width_ratio_step_frame", "shoulder_collapse_expand"),
+            ("max_shoulder_angle_step_frame", "shoulder_angle_step"),
+        ]
+        for key, label in mapping:
+            if key in smeta:
+                add(smeta.get(key), label)
+        kind = smeta.get("orientation_fail_kind")
+        if kind == "shoulder_width_collapse_expand":
+            add(smeta.get("shoulder_width_ratio_step_frame"), "shoulder_collapse_expand")
+        elif kind == "shoulder_width_ratio_step":
+            add(smeta.get("max_shoulder_width_ratio_step_frame"), "shoulder_width_step")
+        elif kind == "shoulder_line_angle_step":
+            add(smeta.get("max_shoulder_angle_step_frame"), "shoulder_angle_step")
+        if fr == "keypoint_teleport_step":
+            add(smeta.get("max_keypoint_step_frame"), "keypoint_teleport_step")
+        elif fr == "track_teleport_step":
+            add(smeta.get("max_anchor_step_frame"), "track_teleport_step")
+
+    return out
+
+
+def _primary_fail_frame(smeta: dict[str, Any], playlist_reason: str | None) -> int | None:
+    reason = (playlist_reason or smeta.get("fail_reason") or "").strip()
+    keys_by_reason: dict[str, list[str]] = {
+        "keypoint_teleport_step": ["max_keypoint_step_frame"],
+        "track_teleport_step": ["max_anchor_step_frame"],
+        "torso_orientation_step": [
+            "shoulder_width_ratio_step_frame",
+            "max_shoulder_width_ratio_step_frame",
+            "max_shoulder_angle_step_frame",
+        ],
+    }
+    for key in keys_by_reason.get(reason, []):
+        if key in smeta:
+            try:
+                fi = int(smeta[key])
+                if fi >= 0:
+                    return fi
+            except (TypeError, ValueError):
+                pass
+    culprits = _culprit_frames_from_meta(smeta)
+    if culprits:
+        return min(culprits.keys())
+    return None
 
 
 def _run_triton_extract(video: Path, out_dir: Path, *, triton_url: str, parallel: int) -> Path:
@@ -151,7 +284,43 @@ def _shoulder_width_ratio(frame: np.ndarray) -> float | None:
     return sw / tm[2]
 
 
-def _frame_diagnostics(poses: np.ndarray, idx: int, valid_mask: np.ndarray | None) -> dict:
+def _shoulder_line_angle_deg(frame: np.ndarray) -> float | None:
+    sl, sr = frame[0], frame[1]
+    vis = _visible_joint_mask(frame)
+    if not (vis[0] and vis[1]):
+        return None
+    v = sr - sl
+    n = float(np.linalg.norm(v))
+    if n < 1e-6:
+        return None
+    return float(np.degrees(np.arctan2(v[1], v[0])))
+
+
+def _angle_delta_deg(a: float, b: float) -> float:
+    d = abs(b - a) % 360.0
+    return min(d, 360.0 - d)
+
+
+def _limb_swap_frame(frame: np.ndarray) -> bool:
+    sl, sr, wl, wr = frame[0], frame[1], frame[4], frame[5]
+    vis = _visible_joint_mask(frame)
+    if not (vis[0] and vis[1] and vis[4] and vis[5]):
+        return False
+    d_l = float(np.linalg.norm(wl - sl))
+    d_r = float(np.linalg.norm(wl - sr))
+    e_l = float(np.linalg.norm(wr - sr))
+    e_r = float(np.linalg.norm(wr - sl))
+    return d_r < d_l * 0.85 and e_r < e_l * 0.85
+
+
+def _frame_diagnostics(
+    poses: np.ndarray,
+    idx: int,
+    valid_mask: np.ndarray | None,
+    *,
+    warmup_end: int = CFG_WARMUP_MIN,
+    extra_issues: list[str] | None = None,
+) -> dict:
     t = poses.shape[0]
     frame = poses[idx]
     vis = _visible_joint_mask(frame)
@@ -166,8 +335,9 @@ def _frame_diagnostics(poses: np.ndarray, idx: int, valid_mask: np.ndarray | Non
     if tm:
         diag["torso_len"] = round(tm[2], 5)
         diag["shoulder_width_ratio"] = round(_shoulder_width_ratio(frame) or 0.0, 5)
+    kp_i = -1
+    prev = poses[idx - 1] if idx > 0 else frame
     if idx > 0:
-        prev = poses[idx - 1]
         tm0 = _torso_metrics(prev)
         tm1 = _torso_metrics(frame)
         if tm0 and tm1:
@@ -192,18 +362,55 @@ def _frame_diagnostics(poses: np.ndarray, idx: int, valid_mask: np.ndarray | Non
             diag["max_kp_step_torso"] = round(max_kp, 3)
             if kp_i >= 0:
                 diag["max_kp_joint"] = JOINT_NAMES[kp_i]
-    flags = []
-    if diag.get("hip_mid_step_over_torso", 0) > 0.45:
-        flags.append("teleport_torso?")
-    if diag.get("max_kp_step_torso", 0) > 0.38:
-        flags.append("teleport_kp?")
-    if diag.get("shoulder_width_delta", 0) > 0.25:
-        flags.append("shoulder_jump?")
-    if nvis < 5:
-        flags.append("low_joints")
+    missing = [JOINT_NAMES[k] for k in range(8) if not vis[k]]
+    diag["missing_joints"] = missing
+    highlight_joint = -1
+    if idx > warmup_end:
+        if diag.get("hip_mid_step_over_torso", 0) > CFG_TELEPORT_TORSO:
+            diag["anchor_teleport"] = True
+        ang0 = _shoulder_line_angle_deg(prev) if idx > 0 else None
+        ang1 = _shoulder_line_angle_deg(frame)
+        if ang0 is not None and ang1 is not None:
+            dang = _angle_delta_deg(ang0, ang1)
+            diag["shoulder_angle_delta_deg"] = round(dang, 2)
+    flags: list[str] = []
+    issues_es: list[str] = []
+    if extra_issues:
+        for it in extra_issues:
+            flags.append(it)
+            issues_es.append(FLAG_LABELS_ES.get(it, it))
+
+    if idx > warmup_end:
+        if diag.get("hip_mid_step_over_torso", 0) > CFG_TELEPORT_TORSO:
+            flags.append("track_teleport_step")
+            issues_es.append(FLAG_LABELS_ES["track_teleport_step"])
+        if diag.get("max_kp_step_torso", 0) > CFG_KP_STEP:
+            flags.append("keypoint_teleport_step")
+            issues_es.append(FLAG_LABELS_ES["keypoint_teleport_step"])
+            if kp_i >= 0:
+                highlight_joint = kp_i
+        if diag.get("shoulder_width_delta", 0) > CFG_SWR_STEP:
+            flags.append("shoulder_width_step")
+            issues_es.append(FLAG_LABELS_ES["shoulder_width_step"])
+        if diag.get("shoulder_angle_delta_deg", 0) > CFG_SH_ANGLE:
+            flags.append("shoulder_angle_step")
+            issues_es.append(FLAG_LABELS_ES["shoulder_angle_step"])
+    if _limb_swap_frame(frame):
+        flags.append("limb_swap_frame")
+        issues_es.append(FLAG_LABELS_ES["limb_swap_frame"])
+    if nvis < 8:
+        flags.append("incomplete_skeleton" if nvis < 5 else "low_joints")
+        issues_es.append(
+            FLAG_LABELS_ES["incomplete_skeleton"]
+            if nvis < 5
+            else FLAG_LABELS_ES["low_joints"]
+        )
     if valid_mask is not None and idx < len(valid_mask) and not valid_mask[idx]:
         flags.append("vm_false")
-    diag["flags"] = flags
+        issues_es.append(FLAG_LABELS_ES["vm_false"])
+    diag["flags"] = list(dict.fromkeys(flags))
+    diag["issues_es"] = list(dict.fromkeys(issues_es))
+    diag["highlight_joint"] = highlight_joint
     return diag
 
 
@@ -224,6 +431,7 @@ def _draw_frame(
     pose_frame: np.ndarray,
     *,
     show_video: bool,
+    diag: dict | None = None,
 ) -> Image.Image:
     h, w = bgr.shape[:2]
     if show_video:
@@ -234,21 +442,53 @@ def _draw_frame(
     draw = ImageDraw.Draw(img)
     pts = _norm_to_px(pose_frame, w, h)
     vis = _visible_joint_mask(pose_frame)
+    highlight = int(diag.get("highlight_joint", -1)) if diag else -1
+    bad_frame = bool(diag and diag.get("issues_es"))
     for a, b in CONNECTIONS:
         if vis[a] and vis[b] and np.isfinite(pts[a]).all() and np.isfinite(pts[b]).all():
-            draw.line(
-                [tuple(pts[a]), tuple(pts[b])],
-                fill=(0, 255, 120),
-                width=3,
-            )
+            col = (255, 60, 200) if (a == highlight or b == highlight) else (0, 255, 120)
+            draw.line([tuple(pts[a]), tuple(pts[b])], fill=col, width=3)
+        elif not (vis[a] and vis[b]):
+            mid_x, mid_y = w // 2, h // 2
+            if vis[a] and np.isfinite(pts[a]).all():
+                draw.line([tuple(pts[a]), (mid_x, mid_y)], fill=(120, 60, 60), width=2)
+            if vis[b] and np.isfinite(pts[b]).all():
+                draw.line([tuple(pts[b]), (mid_x, mid_y)], fill=(120, 60, 60), width=2)
     for k in range(8):
+        label = f"{k}:{JOINT_NAMES[k].split('_')[-1][:1]}"
         if not vis[k] or not np.isfinite(pts[k]).all():
+            y0 = 28 + k * 22
+            draw.rectangle([8, y0, 210, y0 + 18], fill=(40, 0, 0))
+            draw.text((12, y0 + 2), f"— {label} ausente", fill=(255, 140, 140))
             continue
-        color = (255, 80, 80) if not vis[k] else (255, 220, 0)
+        if k == highlight:
+            color = (255, 0, 255)
+            r = 9
+        else:
+            color = (255, 220, 0)
+            r = 6
         x, y = int(pts[k][0]), int(pts[k][1])
-        r = 6
         draw.ellipse([x - r, y - r, x + r, y + r], fill=color, outline=(255, 255, 255))
-        draw.text((x + 8, y - 8), str(k), fill=(255, 255, 255))
+        draw.text((x + 8, y - 8), label, fill=(255, 255, 255))
+    banner_h = 78 if diag and (diag.get("issues_es") or bad_frame) else 0
+    if banner_h:
+        draw.rectangle([0, 0, w, banner_h], fill=(90, 0, 0) if bad_frame else (40, 40, 0))
+        y_txt = 6
+        if diag and diag.get("issues_es"):
+            draw.text((10, y_txt), " | ".join(diag["issues_es"][:3]), fill=(255, 230, 200))
+            y_txt += 22
+        if diag and diag.get("missing_joints"):
+            miss = ", ".join(j.split("_")[-1] for j in diag["missing_joints"][:6])
+            draw.text((10, y_txt), f"Faltan: {miss}", fill=(255, 180, 180))
+            y_txt += 20
+        if diag:
+            parts = []
+            if "max_kp_joint" in diag:
+                parts.append(f"salto max en {diag['max_kp_joint']}")
+            if "hip_mid_step_over_torso" in diag:
+                parts.append(f"torso step {diag['hip_mid_step_over_torso']}")
+            if parts:
+                draw.text((10, y_txt), " · ".join(parts), fill=(255, 255, 160))
     return img
 
 
@@ -258,22 +498,84 @@ def _format_diag(d: dict) -> str:
         f"  joints visibles: {d['visible_joints']}/8",
         f"  valid_mask: {d.get('valid_mask')}",
     ]
-    for k in ("torso_len", "shoulder_width_ratio", "hip_mid_step_over_torso", "max_kp_step_torso", "max_kp_joint", "shoulder_width_delta"):
+    if d.get("missing_joints"):
+        lines.append("  ausentes: " + ", ".join(d["missing_joints"]))
+    for k in (
+        "torso_len",
+        "shoulder_width_ratio",
+        "hip_mid_step_over_torso",
+        "max_kp_step_torso",
+        "max_kp_joint",
+        "shoulder_width_delta",
+        "shoulder_angle_delta_deg",
+    ):
         if k in d:
             lines.append(f"  {k}: {d[k]}")
-    if d.get("flags"):
-        lines.append("  FLAGS: " + ", ".join(d["flags"]))
+    if d.get("issues_es"):
+        lines.append("  PROBLEMAS:")
+        for issue in d["issues_es"]:
+            lines.append(f"    · {issue}")
+    elif d.get("flags"):
+        lines.append("  flags: " + ", ".join(d["flags"]))
     lines.append("")
     lines.append("Joints: " + ", ".join(f"{i}={JOINT_NAMES[i][:1]}" for i in range(8)))
     return "\n".join(lines)
 
 
-def _scan_bad_frames(poses: np.ndarray, valid_mask: np.ndarray | None) -> list[int]:
-    bad = []
+def _format_clip_sanity_summary(
+    smeta: dict[str, Any],
+    playlist_reason: str | None,
+    culprit: dict[int, list[str]],
+) -> str:
+    lines: list[str] = ["=== CLIP (sanity_pose) ==="]
+    ok_reason = smeta.get("fail_reason")
+    pr = playlist_reason or ok_reason
+    if pr:
+        lines.append(f"FAIL clip: {pr}")
+        lines.append(f"  → {FLAG_LABELS_ES.get(str(pr), str(pr))}")
+    elif smeta:
+        lines.append("sanity clip: OK")
+    pf = _primary_fail_frame(smeta, playlist_reason)
+    if pf is not None:
+        lines.append(f"Ir con [F]: frame ~{pf}")
+    for key, label in (
+        ("max_keypoint_step_torso_l", "pico kp/torso"),
+        ("max_anchor_step_ratio", "pico cadera-hombro/torso"),
+        ("max_shoulder_width_ratio_step", "pico ancho hombros"),
+        ("max_shoulder_angle_step_deg", "pico ángulo hombros (°)"),
+        ("teleport_warmup_end_frame", "fin warmup"),
+    ):
+        if key in smeta:
+            lines.append(f"  {label}: {smeta[key]}")
+    if culprit:
+        fr_sorted = sorted(culprit.keys())
+        preview = ", ".join(str(x) for x in fr_sorted[:24])
+        if len(fr_sorted) > 24:
+            preview += f", … (+{len(fr_sorted) - 24})"
+        lines.append(f"Frames señalados: {preview}")
+    lines.append("")
+    return "\n".join(lines)
+
+
+def _scan_bad_frames(
+    poses: np.ndarray,
+    valid_mask: np.ndarray | None,
+    culprit: dict[int, list[str]] | None = None,
+) -> list[int]:
+    bad: list[int] = []
+    seen: set[int] = set()
+    if culprit:
+        for fi in culprit:
+            if fi not in seen:
+                seen.add(fi)
+                bad.append(fi)
     for i in range(poses.shape[0]):
-        d = _frame_diagnostics(poses, i, valid_mask)
-        if d.get("flags"):
+        extra = (culprit or {}).get(i)
+        d = _frame_diagnostics(poses, i, valid_mask, extra_issues=extra)
+        if d.get("flags") and i not in seen:
+            seen.add(i)
             bad.append(i)
+    bad.sort()
     return bad
 
 
@@ -302,7 +604,7 @@ def _export_frames(
             i += 1
             continue
         diag = _frame_diagnostics(poses, i, valid_mask)
-        img = _draw_frame(frame, poses[i], show_video=True)
+        img = _draw_frame(frame, poses[i], show_video=True, diag=diag)
         draw = ImageDraw.Draw(img)
         draw.rectangle([0, 0, 480, 120], fill=(0, 0, 0, 180))
         draw.text((8, 8), _format_diag(diag), fill=(255, 255, 200))
@@ -330,6 +632,7 @@ def run_tk(
     bundle: dict,
     *,
     playlist_meta: dict[str, str] | None = None,
+    play_fps: float = 0.0,
 ) -> str:
     try:
         import tkinter as tk
@@ -351,8 +654,27 @@ def run_tk(
     if t_video and abs(t_video - t_pose) > 2:
         _log(f"[sync] AVISO video_T={t_video} pose_T={t_pose} — usando n={n}")
 
-    bad_frames = _scan_bad_frames(poses, valid_mask)
-    idx = {"i": 0}
+    warmup_end = int(
+        bundle.get("sanity_meta", {}).get("teleport_warmup_end_frame") or CFG_WARMUP_MIN
+    )
+    playlist_reason = (playlist_meta or {}).get("sanity_fail_reason") if playlist_meta else None
+    smeta = bundle.get("sanity_meta") or {}
+    culprit = _culprit_frames_from_meta(smeta)
+    bad_frames = _scan_bad_frames(poses, valid_mask, culprit)
+    fail_frame = _primary_fail_frame(smeta, playlist_reason)
+    clip_summary = _format_clip_sanity_summary(smeta, playlist_reason, culprit)
+
+    idx = {"i": fail_frame if fail_frame is not None else 0}
+
+    vfps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
+    if play_fps and play_fps > 0:
+        delay_ms = max(20, int(1000.0 / play_fps))
+    elif vfps > 1:
+        delay_ms = max(20, int(1000.0 / min(vfps, 30.0)))
+    else:
+        delay_ms = 80
+
+    play = {"on": False, "after": None}
 
     action = {"v": "quit"}
 
@@ -381,24 +703,45 @@ def run_tk(
     txt.pack(side=tk.RIGHT, fill=tk.Y)
 
     show_video = tk.BooleanVar(value=True)
+    btn_play = None
+
+    def stop_play() -> None:
+        play["on"] = False
+        if play["after"] is not None:
+            root.after_cancel(play["after"])
+            play["after"] = None
+        if btn_play is not None:
+            btn_play.config(text="▶ Play")
 
     def render():
+        stop_play()
         i = max(0, min(idx["i"], n - 1))
+        idx["i"] = i
         cap.set(cv2.CAP_PROP_POS_FRAMES, i)
         ok, frame = cap.read()
         if not ok:
             frame = np.zeros((480, 640, 3), dtype=np.uint8)
-        diag = _frame_diagnostics(poses, i, valid_mask)
-        img = _draw_frame(frame, poses[i], show_video=show_video.get())
+        extra = culprit.get(i)
+        diag = _frame_diagnostics(
+            poses, i, valid_mask, warmup_end=warmup_end, extra_issues=extra
+        )
+        if fail_frame is not None and i == fail_frame:
+            diag.setdefault("issues_es", [])
+            if "FAIL principal (sanity)" not in diag["issues_es"]:
+                diag["issues_es"].insert(0, "FAIL principal (sanity)")
+        img = _draw_frame(frame, poses[i], show_video=show_video.get(), diag=diag)
         if img.width != DISPLAY_W or img.height != DISPLAY_H:
             img = img.resize((DISPLAY_W, DISPLAY_H), Image.Resampling.LANCZOS)
         photo = ImageTk.PhotoImage(img)
         canvas.configure(image=photo)
         canvas.image = photo
         txt.delete("1.0", tk.END)
+        txt.insert(tk.END, clip_summary)
         txt.insert(tk.END, _format_diag(diag))
         if i in bad_frames:
-            txt.insert(tk.END, "\n*** frame en lista sospechosa (sanity-like) ***\n")
+            txt.insert(tk.END, "\n*** frame marcado (heurística / sanity) ***\n")
+        if fail_frame is not None and i == fail_frame:
+            txt.insert(tk.END, "\n>>> FRAME CULPABLE sanity <<<\n")
         scale.set(i)
 
     scale = tk.Scale(root, from_=0, to=max(0, n - 1), orient=tk.HORIZONTAL, length=900, command=lambda _v: None)
@@ -414,14 +757,65 @@ def run_tk(
     frm_btn.pack(fill=tk.X, padx=8, pady=4)
 
     def step(d: int):
+        stop_play()
         idx["i"] = max(0, min(n - 1, idx["i"] + d))
+        render()
+
+    def tick_play() -> None:
+        if not play["on"]:
+            return
+        if idx["i"] >= n - 1:
+            stop_play()
+            return
+        idx["i"] += 1
+        i = idx["i"]
+        cap.set(cv2.CAP_PROP_POS_FRAMES, i)
+        ok, frame = cap.read()
+        if not ok:
+            stop_play()
+            return
+        extra = culprit.get(i)
+        diag = _frame_diagnostics(
+            poses, i, valid_mask, warmup_end=warmup_end, extra_issues=extra
+        )
+        img = _draw_frame(frame, poses[i], show_video=show_video.get(), diag=diag)
+        if img.width != DISPLAY_W or img.height != DISPLAY_H:
+            img = img.resize((DISPLAY_W, DISPLAY_H), Image.Resampling.LANCZOS)
+        photo = ImageTk.PhotoImage(img)
+        canvas.configure(image=photo)
+        canvas.image = photo
+        txt.delete("1.0", tk.END)
+        txt.insert(tk.END, clip_summary)
+        txt.insert(tk.END, _format_diag(diag))
+        scale.set(i)
+        play["after"] = root.after(delay_ms, tick_play)
+
+    def toggle_play() -> None:
+        if play["on"]:
+            stop_play()
+            return
+        play["on"] = True
+        if btn_play is not None:
+            btn_play.config(text="⏸ Pausa")
+        tick_play()
+
+    def jump_fail() -> None:
+        if fail_frame is None:
+            jump_bad(1 if bad_frames else 0)
+            return
+        stop_play()
+        idx["i"] = max(0, min(n - 1, fail_frame))
         render()
 
     tk.Button(frm_btn, text="◀ -1", command=lambda: step(-1)).pack(side=tk.LEFT)
     tk.Button(frm_btn, text="+1 ▶", command=lambda: step(1)).pack(side=tk.LEFT, padx=4)
+    btn_play = tk.Button(frm_btn, text="▶ Play", command=toggle_play)
+    btn_play.pack(side=tk.LEFT, padx=8)
+    tk.Button(frm_btn, text="⏭ FAIL (F)", command=jump_fail).pack(side=tk.LEFT, padx=4)
     tk.Checkbutton(frm_btn, text="Vídeo de fondo", variable=show_video, command=render).pack(side=tk.LEFT, padx=8)
 
     def jump_bad(delta: int):
+        stop_play()
         if not bad_frames:
             return
         i = idx["i"]
@@ -456,6 +850,9 @@ def run_tk(
 
     root.bind("<Left>", lambda _e: step(-1))
     root.bind("<Right>", lambda _e: step(1))
+    root.bind("<space>", lambda _e: toggle_play())
+    root.bind("<f>", lambda _e: jump_fail())
+    root.bind("<F>", lambda _e: jump_fail())
     root.bind("<p>", lambda _e: go_prev_clip() if playlist_meta else None)
     root.bind("<P>", lambda _e: go_prev_clip() if playlist_meta else None)
     root.bind("<n>", lambda _e: go_next_clip() if playlist_meta else None)
@@ -499,6 +896,8 @@ def _run_playlist(args: argparse.Namespace) -> int:
             pos += 1
             continue
         bundle = _load_pose_bundle(user_dir.resolve())
+        _ok, smeta = _evaluate_clip_sanity(bundle["poses_full"])
+        bundle["sanity_meta"] = smeta
         meta = dict(row)
         meta["total"] = str(len(rows))
         _log(
@@ -516,7 +915,7 @@ def _run_playlist(args: argparse.Namespace) -> int:
             )
             pos += 1
             continue
-        nav = run_tk(video, bundle, playlist_meta=meta)
+        nav = run_tk(video, bundle, playlist_meta=meta, play_fps=float(args.play_fps))
         if nav == "next":
             pos += 1
         elif nav == "prev":
@@ -559,6 +958,12 @@ def main() -> int:
         help="Sin tkinter: escribe JPG por frame + bad_frames.txt",
     )
     ap.add_argument("--export-every", type=int, default=1, help="Cada N frames al exportar")
+    ap.add_argument(
+        "--play-fps",
+        type=float,
+        default=0.0,
+        help="Velocidad Play (0 = FPS del vídeo o ~12)",
+    )
     args = ap.parse_args()
 
     if args.playlist_csv:
@@ -585,11 +990,15 @@ def main() -> int:
         user_dir = _run_triton_extract(video, out, triton_url=args.triton_url, parallel=args.parallel)
 
     bundle = _load_pose_bundle(user_dir)
+    _ok, smeta = _evaluate_clip_sanity(bundle["poses_full"])
+    bundle["sanity_meta"] = smeta
     _log(
         f"[poses] T={bundle['poses_full'].shape[0]} "
         f"vm={'sí' if bundle['valid_mask'] is not None else 'no'} "
         f"dir={bundle['user_dir']}"
     )
+    if smeta.get("fail_reason"):
+        _log(f"[sanity] FAIL={smeta.get('fail_reason')}")
 
     if args.export_dir:
         _export_frames(
@@ -601,7 +1010,7 @@ def main() -> int:
         )
         return 0
 
-    run_tk(video, bundle)
+    run_tk(video, bundle, play_fps=float(args.play_fps))
     return 0
 
 
