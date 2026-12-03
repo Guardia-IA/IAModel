@@ -19,7 +19,7 @@ They will retrain after a geometric **pose sanity** filter, so clips with telepo
 Decisions already taken:
 
 1. **Multiclass training is cancelled.** Do not recommend it, do not allocate runs to it, do not treat per-category accuracy as the objective. Folder ids still exist and still matter for stratification, hard negatives, and sampling. The **head is binary**: robbery vs not.
-2. **The next training version uses the pose sanity filter specified in §3.4.** A clip that fails it is not a training row, not a validation row, and not a test row. You must say whether that specification is right or what to change before the run.
+2. **Sanity is not applied in the training that exists today.** Clips are loaded from `poses_full.npy` / `poses.npy` as exported. The **next** version will run the filter in §3.4 on **every real clip and every synthetic variant**, and keep only the ones that pass, in train, val, and test. You must say whether that specification is right, whether synthetics should be re-checked, and what to change before the run.
 3. Split by **clip identity**. Validation and the final test are **real clips only**.
 4. Proposed augmentation: about **five geometric variants per training clip**. You may reject or change the number.
 5. Several architectures, then an ensemble. You decide similar vs diverse members.
@@ -195,7 +195,7 @@ The numbers in §3 are this specification, not an older stricter one.
 - One arm reaching across the body. A swap counts only when **both** wrists are on the wrong side.
 - A missing elbow or wrist for a few frames. Incomplete skeletons are not a fail while the full-skeleton ratio gate is off.
 
-**Where it sits in the next campaign.** Quality gate first (single user, file present), then this filter, then the clip-level split. The same pass/fail bit is used for train, val, and test. The 4 020 fails in §3.1 are exactly this spec. You may tell the owner to change a threshold before training. You may not silently train on the fails.
+**Where it sits today vs next.** Today the trainer does **not** call this filter. The December preflight is an offline report only. The next version will call it as a gate: quality (single user, file present) → this filter on the array that will actually be trained → clip-level split. The same pass/fail bit applies to train, val, and test. A synthetic variant that fails after augmentation is dropped; it is not repaired. The 4 020 fails in §3.1 are this spec on the **raw** `poses_full.npy`, before any smoother. You may tell the owner to change a threshold. You may not tell them the current trainer already does this.
 
 Hypothesis to stress-test: this filter removes the “glitch ⇒ theft” mode and does not replace mining real shopping false alarms. The falsifier is one architecture, one split, sanity on vs off, false positives at fixed recall on a frozen test.
 
@@ -315,7 +315,43 @@ Allowed op families in the current code: mirror, rotate, scale, shift, noise, sp
 
 ---
 
-## 7. How training is selected today, and why you may change it
+## 7. Optional proposal — smooth the skeleton before training (not done today)
+
+The owner has an **offline** smoother in another project (HAR_v2). It is **not** wired into this trainer, **not** wired into production C3, and **not** applied to the counts in §3. They want your opinion on whether the next campaign should run it on every training array.
+
+**Idea.** Take each `poses_full.npy` (and each synthetic variant) and, **before** the network sees it, replace jitter with a more human trajectory: vibrating wrists and elbows, high-frequency shake, some global torso drift. The stored file on disk can stay raw. The tensor that enters augmentation and the model would be the smoothed one. Val and test would use the **same** smoother as train, or the comparison is meaningless. Production would also have to smooth the live buffer, or this is another train/serve mismatch.
+
+**Status of the tool.** Experimental. Input is `(T, 8, 2)` or `(T, 8, 3)` with optional confidence; confidence below a threshold is set to NaN **before** smoothing. Joints 0–7 are the same eight. Core / torso joints are 0, 1, 6, 7. Two methods exist.
+
+**Method A — temporal median, optional stabilization.**
+
+1. Odd-window sliding median per joint (`nanmedian`). Edges do not invent samples.
+2. If stabilization is on: an EMA of the hip center removes global drift by translating every valid joint in the frame; a second EMA is applied **only** to the core (shoulders and hips). Elbows and wrists do **not** go through that EMA.
+3. A hysteresis state machine on core motion. While the torso is “quiet,” only the torso is stabilized; the arms stay raw, so a pocket gesture is not turned into slow motion. An earlier version that EMA-smoothed every joint did that and was rejected.
+4. If a raw frame has fewer than 4 valid joints, the output frame is all NaN.
+
+Typical starting points at 12 fps: window 5 with stabilization for a stable review; window 3 without stabilization when the gesture is fast.
+
+**Method B — constant-velocity Kalman plus an RTS smoother, one filter per joint.**
+
+- Distances are in torso lengths, so the noise scales with how large the person is in the image.
+- Implausible spikes are rejected. A large torso jump is treated as an identity change and the filter is cut.
+- Process noise adapts to speed and is different for core, elbow, and wrist.
+- Observation noise follows detector confidence.
+- Two profiles: `train` and `viz`. `viz` is quieter at rest; both are meant to stay responsive during a gesture. The profiles are a starting point, not a calibrated store model.
+
+**Known limits.**
+
+- A low-pass attenuates very fast concealments. That can hurt recall on the exact gesture this model exists to catch.
+- The median does not enforce bone lengths. A short gap can blend with neighboring valid frames; the final mask only partially prevents that.
+- Smoothing can **hide** a teleport. If you smooth first and then run sanity, a glitch may pass. If you run sanity on the raw array and only then smooth, you still drop teleports and you only denoise clips you already trust. The owner has not chosen the order. You must.
+- Applying the smoother to synthetic variants as well as the original is what they asked. Say whether that double-processes noise the augmentation just added.
+
+**Question for you (Q21).** Use it or not. If yes: which method, which profile or window, raw-then-sanity-then-smooth versus smooth-then-sanity, and whether val/test/production must share it. If no: one sentence on why jitter should be left for the network.
+
+---
+
+## 8. How training is selected today, and why you may change it
 
 - Checkpoint: best **validation accuracy**. Replace this. Prefer validation **recall at a fixed FP budget**, or a utility you define in one sentence.
 - Thresholds: sweep on val from 0.50 to 0.98 (step 0.02) for probabilities, and a logit-margin sweep. **Do not tune on test.**
@@ -325,11 +361,11 @@ Allowed op families in the current code: mirror, rotate, scale, shift, noise, sp
 
 ---
 
-## 8. Questions you must answer
+## 9. Questions you must answer
 
 Answer every question. If evidence is thin, state the assumption and give a conditional answer.
 
-**Q1. Sanity specification (required).** The next version will train, validate, and test only on clips that pass §3.4. Say **accept** or **amend**. If you amend, give the new threshold and which real gesture you are trying to keep or reject (profile reach, back view, cart turn, true teleport). Category 6 now fails **9.2%** under this spec. Is that low enough to train?
+**Q1. Sanity specification (required).** Today the trainer does **not** apply §3.4. The next version will, on every real clip and every synthetic variant, and will drop failures from train, val, and test. Say **accept** or **amend**. If you amend, give the new threshold and which real gesture you are trying to keep or reject (profile reach, back view, cart turn, true teleport). Category 6 now fails **9.2%** under this spec on raw `poses_full.npy`. Is that low enough to train? Should a variant be re-checked after augmentation, or is the parent clip’s pass enough?
 
 **Q2. Profile grace.** Are ~16 recovery frames and anchor step ≤ 0.32 × torso sensible at 12 Hz? What real track switch gets through if grace is too loose?
 
@@ -375,9 +411,11 @@ Answer every question. If evidence is thin, state the assumption and give a cond
 
 If a list is empty, say so in one line.
 
+**Q21. Skeleton smoothing (required).** Read §7. It is **not** in the current trainer. Should the next campaign smooth every original `poses_full.npy` and every synthetic variant before the network? If yes, name the method (`median` window 3 or 5, with or without stabilization, or Kalman `train` / `viz`), the order relative to sanity (smooth can hide a teleport), and whether val, test, and production must use the same smoother. If no, say what jitter you prefer to leave in the loss. Do not recommend wiring it into production HAR v3; this question is only the Stage-1 tensor.
+
 ---
 
-## 9. Non-goals
+## 10. Non-goals
 
 - Do not redesign the tracker, Triton pose model, or the HAR second stage.
 - Do not propose RGB training.
@@ -388,7 +426,7 @@ If a list is empty, say so in one line.
 
 ---
 
-## 10. Facts you must not “correct” without saying you are assuming
+## 11. Facts you must not “correct” without saying you are assuming
 
 - Usable pool: **19 717 sanity PASS** / **23 737** quality-OK / **16.94%** fail. Category 6: **3 808 pass / 384 fail**. Category 14: **365 pass / 36 fail**. Positives: **4 173 (21.2%)**.
 - The strict filter’s ~50% fail rate and category 6’s ~42% fail rate are **obsolete**.
@@ -397,19 +435,21 @@ If a list is empty, say so in one line.
 - Strong historical models were TCN-GRU **48/49**, often ensembled with conformer-like **53**.
 - Production buffers are short and fixed. Full-clip resampling is a known risk.
 - Multiclass is cancelled.
+- **Sanity is not in the current training loop.** The next version is proposed to gate every real clip and every synthetic on §3.4.
+- **Skeleton smoothing is not in the current training loop.** It is an optional preprocess from HAR_v2 (§7), offline only.
 
 ---
 
-## 11. What you must write back
+## 12. What you must write back
 
 Write **one Markdown file in English**. Suggested name: `EXPERT_RESPONSE_SANITY_BINARY_CAMPAIGN.md`.
 
 The file is the whole answer. Do not wrap it in a chatty preamble and do not ask the owner what to do next. Use these sections, in this order:
 
 1. **Executive summary** (at most 12 bullets). What to train, what not to train, expected direction of recall and false positives.
-2. **Answers to Q1–Q20.** One heading per question. No skipped numbers.
+2. **Answers to Q1–Q21.** One heading per question. No skipped numbers.
 3. **Campaign you would actually run.** A table or numbered list: cell, architecture, `seq_len`, epochs, early-stopping rule, augmentation (on/off, how many, which classes), split ratios pinned, seeds. A separate **do-not-run** list (multiclass, cells, architectures, augmentations).
-4. **What you would change** relative to today: the sanity specification in §3.4 (accept or amend), checkpoint metric, threshold protocol, ensemble rule, class balance, category-6 sampling, pose source. Each change in one or two sentences with the reason.
+4. **What you would change** relative to today: the sanity specification in §3.4 (accept or amend; it is not in training yet), whether to smooth (§7), checkpoint metric, threshold protocol, ensemble rule, class balance, category-6 sampling, pose source. Each change in one or two sentences with the reason.
 5. **Execution plan.** Order of runs for about six weeks on one GPU with two jobs at a time. Mark each step S/M/L. Name the metric that **stops** the plan.
 6. **Acceptance.** How the owner knows it worked, in curated-clip units **and** in a session/interaction illustration. Include the sanity-on vs sanity-off comparison.
 7. **Risks and assumptions.** What would make this advice wrong.
