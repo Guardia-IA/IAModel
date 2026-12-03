@@ -4,7 +4,8 @@ Inventario data_result + filtros de calidad (collect) + sanity_pose sobre poses.
 
 Uso:
   python3 -u preflight_sanity_data_result.py --data-root /ruta/data_result
-  python3 -u preflight_sanity_data_result.py --data-root /ruta/data_result --debug 5
+  python3 -u preflight_sanity_data_result.py --data-root /ruta/data_result --json-out ./report.json
+  python3 -u preflight_sanity_data_result.py --data-root /ruta/data_result --sample-every 10 --debug 5
 
 En SSH, usa ``python3 -u`` (o ``stdbuf -oL``) para ver la traza en tiempo real.
 
@@ -186,17 +187,6 @@ def _sanity_input_path(user_dir: Path) -> tuple[Path | None, str]:
 
 
 @dataclass
-class ClipEval:
-    folder_cat: int
-    cat_str: str
-    clip_name: str
-    track_id: int | None
-    stage: str  # quality_reject | sanity_pass | sanity_fail | skip
-    detail: str = ""
-    sanity_fail_reason: str | None = None
-
-
-@dataclass
 class RunStats:
     started: float = field(default_factory=time.monotonic)
     clip_dirs_total: int = 0
@@ -210,7 +200,65 @@ class RunStats:
     sanity_fail_reasons: Counter = field(default_factory=Counter)
     sanity_fail_by_cat: dict[int, int] = field(default_factory=lambda: defaultdict(int))
     sanity_pass_by_cat: dict[int, int] = field(default_factory=lambda: defaultdict(int))
-    rows: list[ClipEval] = field(default_factory=list)
+    fail_records: list[dict[str, Any]] = field(default_factory=list)
+    sample_records: list[dict[str, Any]] = field(default_factory=list)
+
+
+def _clip_record(
+    *,
+    data_root: Path,
+    clip_dir: Path,
+    folder_cat: int,
+    cat_str: str,
+    clip_name: str,
+    track_id: int | None,
+    stage: str,
+    detail: str = "",
+    sanity_fail_reason: str | None = None,
+    user_dir: Path | None = None,
+) -> dict[str, Any]:
+    try:
+        rel = str(clip_dir.relative_to(data_root))
+    except ValueError:
+        rel = clip_name
+    rec: dict[str, Any] = {
+        "clip_dir": str(clip_dir.resolve()),
+        "clip_relpath": rel,
+        "category": folder_cat,
+        "cat_str": cat_str,
+        "clip_name": clip_name,
+        "track_id": track_id,
+        "stage": stage,
+        "detail": detail,
+        "sanity_fail_reason": sanity_fail_reason,
+    }
+    if user_dir is not None and user_dir.is_dir():
+        rec["user_dir"] = str(user_dir.resolve())
+        pf = user_dir / "poses_full.npy"
+        pn = user_dir / "poses.npy"
+        vm = user_dir / "valid_mask.npy"
+        if pf.is_file():
+            rec["poses_full"] = str(pf)
+        if pn.is_file():
+            rec["poses_npy"] = str(pn)
+        if vm.is_file():
+            rec["valid_mask"] = str(vm)
+    return rec
+
+
+def _store_result(
+    stats: RunStats,
+    *,
+    clip_idx: int,
+    sample_every: int,
+    record: dict[str, Any],
+) -> None:
+    stage = str(record.get("stage") or "")
+    if stage == "sanity_fail":
+        stats.fail_records.append(record)
+        return
+    if sample_every > 0 and (clip_idx % sample_every) == 0:
+        stats.sample_records.append(record)
 
 
 def _evaluate_user(
@@ -325,6 +373,7 @@ def run_scan(args: argparse.Namespace) -> RunStats:
     t0 = time.monotonic()
     verbose = not args.quiet
     heartbeat = max(1, int(args.heartbeat_every))
+    sample_every = max(0, int(args.sample_every))
     prev_cat: str | None = None
 
     _log(f"[inicio] data_root={data_root}")
@@ -362,8 +411,20 @@ def run_scan(args: argparse.Namespace) -> RunStats:
         if not meta_path.is_file():
             stats.quality_fail["no_meta_json"] += 1
             stats.quality_fail_by_cat[folder_cat]["no_meta_json"] += 1
-            stats.rows.append(
-                ClipEval(folder_cat, cat_str, clip_name, None, "skip", "no_meta_json")
+            _store_result(
+                stats,
+                clip_idx=idx,
+                sample_every=sample_every,
+                record=_clip_record(
+                    data_root=data_root,
+                    clip_dir=clip_dir,
+                    folder_cat=folder_cat,
+                    cat_str=cat_str,
+                    clip_name=clip_name,
+                    track_id=None,
+                    stage="skip",
+                    detail="no_meta_json",
+                ),
             )
             if verbose:
                 _log(
@@ -377,6 +438,21 @@ def run_scan(args: argparse.Namespace) -> RunStats:
         except json.JSONDecodeError:
             stats.quality_fail["bad_meta_json"] += 1
             stats.quality_fail_by_cat[folder_cat]["bad_meta_json"] += 1
+            _store_result(
+                stats,
+                clip_idx=idx,
+                sample_every=sample_every,
+                record=_clip_record(
+                    data_root=data_root,
+                    clip_dir=clip_dir,
+                    folder_cat=folder_cat,
+                    cat_str=cat_str,
+                    clip_name=clip_name,
+                    track_id=None,
+                    stage="skip",
+                    detail="bad_meta_json",
+                ),
+            )
             if verbose:
                 _log(
                     f"[{idx:6d}/{total}] ETA {eta} | cat {cat_str:>4} | "
@@ -388,6 +464,21 @@ def run_scan(args: argparse.Namespace) -> RunStats:
         if not users:
             stats.quality_fail["no_users"] += 1
             stats.quality_fail_by_cat[folder_cat]["no_users"] += 1
+            _store_result(
+                stats,
+                clip_idx=idx,
+                sample_every=sample_every,
+                record=_clip_record(
+                    data_root=data_root,
+                    clip_dir=clip_dir,
+                    folder_cat=folder_cat,
+                    cat_str=cat_str,
+                    clip_name=clip_name,
+                    track_id=None,
+                    stage="skip",
+                    detail="no_users",
+                ),
+            )
             if verbose:
                 _log(
                     f"[{idx:6d}/{total}] ETA {eta} | cat {cat_str:>4} | "
@@ -398,6 +489,21 @@ def run_scan(args: argparse.Namespace) -> RunStats:
         if args.single_user_only and len(users) != 1:
             stats.quality_fail["multi_user"] += 1
             stats.quality_fail_by_cat[folder_cat]["multi_user"] += 1
+            _store_result(
+                stats,
+                clip_idx=idx,
+                sample_every=sample_every,
+                record=_clip_record(
+                    data_root=data_root,
+                    clip_dir=clip_dir,
+                    folder_cat=folder_cat,
+                    cat_str=cat_str,
+                    clip_name=clip_name,
+                    track_id=None,
+                    stage="quality_reject",
+                    detail=f"multi_user (n={len(users)})",
+                ),
+            )
             if verbose:
                 _log(
                     f"[{idx:6d}/{total}] ETA {eta} | cat {cat_str:>4} | "
@@ -433,10 +539,21 @@ def run_scan(args: argparse.Namespace) -> RunStats:
                         f"[{idx:6d}/{total}] ETA {eta} | cat {cat_str:>4} | "
                         f"{clip_name[:40]:40} u{track_id} | QUALITY FAIL {q_reason}"
                     )
-                stats.rows.append(
-                    ClipEval(
-                        folder_cat, cat_str, clip_name, track_id, "quality_reject", q_reason
-                    )
+                _store_result(
+                    stats,
+                    clip_idx=idx,
+                    sample_every=sample_every,
+                    record=_clip_record(
+                        data_root=data_root,
+                        clip_dir=clip_dir,
+                        folder_cat=folder_cat,
+                        cat_str=cat_str,
+                        clip_name=clip_name,
+                        track_id=track_id,
+                        stage="quality_reject",
+                        detail=q_reason,
+                        user_dir=user_dir,
+                    ),
                 )
                 continue
 
@@ -449,7 +566,21 @@ def run_scan(args: argparse.Namespace) -> RunStats:
                         f"[{idx:6d}/{total}] ETA {eta} | cat {cat_str:>4} | "
                         f"{clip_name[:40]:40} u{track_id} | sanity OK"
                     )
-                stats.rows.append(ClipEval(folder_cat, cat_str, clip_name, track_id, "sanity_pass"))
+                _store_result(
+                    stats,
+                    clip_idx=idx,
+                    sample_every=sample_every,
+                    record=_clip_record(
+                        data_root=data_root,
+                        clip_dir=clip_dir,
+                        folder_cat=folder_cat,
+                        cat_str=cat_str,
+                        clip_name=clip_name,
+                        track_id=track_id,
+                        stage="sanity_pass",
+                        user_dir=user_dir,
+                    ),
+                )
             elif s_ok is False:
                 stats.sanity_fail += 1
                 stats.sanity_fail_by_cat[folder_cat] += 1
@@ -460,15 +591,21 @@ def run_scan(args: argparse.Namespace) -> RunStats:
                     f"[{idx:6d}/{total}] ETA {eta} | cat {cat_str:>4} | "
                     f"{clip_name[:40]:40} u{track_id} | SANITY FAIL {reason}"
                 )
-                stats.rows.append(
-                    ClipEval(
-                        folder_cat,
-                        cat_str,
-                        clip_name,
-                        track_id,
-                        "sanity_fail",
+                _store_result(
+                    stats,
+                    clip_idx=idx,
+                    sample_every=sample_every,
+                    record=_clip_record(
+                        data_root=data_root,
+                        clip_dir=clip_dir,
+                        folder_cat=folder_cat,
+                        cat_str=cat_str,
+                        clip_name=clip_name,
+                        track_id=track_id,
+                        stage="sanity_fail",
                         sanity_fail_reason=reason,
-                    )
+                        user_dir=user_dir,
+                    ),
                 )
             else:
                 stats.quality_fail["sanity_skipped"] += 1
@@ -477,6 +614,22 @@ def run_scan(args: argparse.Namespace) -> RunStats:
                         f"[{idx:6d}/{total}] ETA {eta} | cat {cat_str:>4} | "
                         f"{clip_name[:40]:40} u{track_id} | sanity SKIP ({s_reason})"
                     )
+                _store_result(
+                    stats,
+                    clip_idx=idx,
+                    sample_every=sample_every,
+                    record=_clip_record(
+                        data_root=data_root,
+                        clip_dir=clip_dir,
+                        folder_cat=folder_cat,
+                        cat_str=cat_str,
+                        clip_name=clip_name,
+                        track_id=track_id,
+                        stage="sanity_skipped",
+                        detail=str(s_reason or ""),
+                        user_dir=user_dir,
+                    ),
+                )
 
     return stats
 
@@ -528,6 +681,48 @@ def _print_summary(stats: RunStats, data_root: Path) -> None:
     print("=" * 72)
 
 
+def _write_json_report(
+    path: Path,
+    stats: RunStats,
+    data_root: Path,
+    *,
+    sample_every: int,
+    options: dict[str, Any],
+) -> None:
+    elapsed = time.monotonic() - stats.started
+    candidates = stats.quality_ok
+    sanity_fail_rate = (100.0 * stats.sanity_fail / candidates) if candidates else None
+    payload = {
+        "schema_version": "preflight_sanity_data_result_v1",
+        "generated_at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "data_root": str(data_root),
+        "options": options,
+        "summary": {
+            "elapsed_s": round(elapsed, 3),
+            "clip_dirs_total": stats.clip_dirs_total,
+            "clip_dirs_evaluated": stats.clip_dirs_evaluated,
+            "by_category_clip_dirs": dict(stats.by_category_clip_dirs),
+            "quality_ok_candidates": candidates,
+            "sanity_pass": stats.sanity_pass,
+            "sanity_fail": stats.sanity_fail,
+            "sanity_fail_rate_pct_on_candidates": sanity_fail_rate,
+            "sanity_fail_reasons": dict(stats.sanity_fail_reasons),
+            "sanity_fail_by_category": {str(k): v for k, v in stats.sanity_fail_by_cat.items()},
+            "sanity_pass_by_category": {str(k): v for k, v in stats.sanity_pass_by_cat.items()},
+            "quality_reject_reasons": dict(stats.quality_fail),
+        },
+        "sanity_failures": stats.fail_records,
+        "samples_other_outcomes": {
+            "sample_every_n_clips": sample_every,
+            "count": len(stats.sample_records),
+            "note": "1 registro cada N clip_dirs evaluados (idx % N == 0), excl. sanity_fail",
+            "records": stats.sample_records,
+        },
+    }
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+
+
 def main() -> int:
     _log("=" * 72)
     _log("preflight_sanity_data_result — arranque")
@@ -566,7 +761,24 @@ def main() -> int:
     ap.add_argument("--min-valid-frames", type=int, default=0)
     ap.add_argument("--min-valid-pct", type=float, default=0.0)
     ap.add_argument("--max-occlusion-ratio", type=float, default=90.0)
-    ap.add_argument("--json-out", type=Path, default=None, help="Volcar resumen y filas detalle")
+    ap.add_argument(
+        "--json-out",
+        type=Path,
+        default=None,
+        help="Ruta del informe JSON (default: ./preflight_sanity_YYYYMMDD_HHMMSS.json)",
+    )
+    ap.add_argument(
+        "--no-json-out",
+        action="store_true",
+        help="No escribir JSON al terminar",
+    )
+    ap.add_argument(
+        "--sample-every",
+        type=int,
+        default=10,
+        metavar="N",
+        help="En JSON, guardar ruta de 1 clip cada N que NO sea sanity_fail (default 10)",
+    )
     ap.add_argument(
         "--heartbeat-every",
         type=int,
@@ -587,38 +799,34 @@ def main() -> int:
     args = ap.parse_args()
 
     stats = run_scan(args)
-    _print_summary(stats, Path(args.data_root).resolve())
+    data_root = Path(args.data_root).resolve()
+    _print_summary(stats, data_root)
 
-    if args.json_out:
-        payload = {
-            "data_root": str(Path(args.data_root).resolve()),
-            "clip_dirs_total": stats.clip_dirs_total,
-            "clip_dirs_evaluated": stats.clip_dirs_evaluated,
-            "by_category_clip_dirs": dict(stats.by_category_clip_dirs),
-            "quality_ok": stats.quality_ok,
-            "sanity_pass": stats.sanity_pass,
-            "sanity_fail": stats.sanity_fail,
-            "sanity_fail_reasons": dict(stats.sanity_fail_reasons),
-            "sanity_fail_by_cat": {str(k): v for k, v in stats.sanity_fail_by_cat.items()},
-            "sanity_pass_by_cat": {str(k): v for k, v in stats.sanity_pass_by_cat.items()},
-            "quality_fail": dict(stats.quality_fail),
-            "elapsed_s": round(time.monotonic() - stats.started, 3),
-            "rows": [
-                {
-                    "folder_cat": r.folder_cat,
-                    "cat_str": r.cat_str,
-                    "clip_name": r.clip_name,
-                    "track_id": r.track_id,
-                    "stage": r.stage,
-                    "detail": r.detail,
-                    "sanity_fail_reason": r.sanity_fail_reason,
-                }
-                for r in stats.rows
-            ],
+    if not args.no_json_out:
+        json_path = args.json_out
+        if json_path is None:
+            json_path = Path(f"preflight_sanity_{time.strftime('%Y%m%d_%H%M%S')}.json")
+        opts = {
+            "debug": args.debug,
+            "pose_source": args.pose_source,
+            "single_user_only": args.single_user_only,
+            "min_clip_seconds": args.min_clip_seconds,
+            "min_valid_frames": args.min_valid_frames,
+            "min_valid_pct": args.min_valid_pct,
+            "max_occlusion_ratio": args.max_occlusion_ratio,
+            "sample_every": args.sample_every,
         }
-        args.json_out.parent.mkdir(parents=True, exist_ok=True)
-        args.json_out.write_text(json.dumps(payload, indent=2), encoding="utf-8")
-        _log(f"[json] escrito {args.json_out}")
+        _write_json_report(
+            json_path,
+            stats,
+            data_root,
+            sample_every=int(args.sample_every),
+            options=opts,
+        )
+        _log(
+            f"[json] {json_path.resolve()} | "
+            f"failures={len(stats.fail_records)} samples={len(stats.sample_records)}"
+        )
 
     return 0
 
