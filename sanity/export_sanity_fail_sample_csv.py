@@ -187,12 +187,22 @@ def main() -> int:
         action="store_true",
         help="Exportar todos los sanity_failures (ignora --total/--cat6)",
     )
+    ap.add_argument(
+        "--only-category",
+        type=int,
+        default=None,
+        metavar="N",
+        help="Solo fallos de esta categoría de carpeta (6 = robos). Combinar con --all",
+    )
     args = ap.parse_args()
 
     data = json.loads(args.json.expanduser().read_text(encoding="utf-8"))
     failures = list(data.get("sanity_failures") or [])
+    if args.only_category is not None:
+        want = int(args.only_category)
+        failures = [r for r in failures if int(r.get("category") or -1) == want]
     if not failures:
-        raise SystemExit(f"Sin sanity_failures en {args.json}")
+        raise SystemExit(f"Sin sanity_failures (filtro categoría={args.only_category}) en {args.json}")
 
     n_rows, n6, missing = write_viewer_playlist_csv(
         failures,

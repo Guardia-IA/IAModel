@@ -134,7 +134,7 @@ Python dataclass in `sanity_pose.py`. Production wiring via `build_sanity_pose_c
 | `hip_jump_torso_l` | `0.75` | Per-step hip jump for identity-break counter. |
 | `scale_jump_ratio` | `0.40` | Torso scale change threshold. |
 | `max_identity_break_frac` | `0.08` | Fraction of track frames allowed to break identity. |
-| `max_limb_swap_frames` | `0` | Allowed limb-swap frames (0 = any swap fails). |
+| `max_limb_swap_frames` | `3` | Frames with an obvious frontal double-wrist swap before fail. Profile/back (shoulder width / torso &lt; `min_shoulder_width_for_limb_swap`, default 0.40) and a single arm crossing the body do not count. |
 | `min_bone_length_torso_ratio` / `max_bone_length_torso_ratio` | `0.008` / `3.5` | Arm segment length vs torso. |
 | `max_bad_bone_frame_frac` | `0.10` | Bad bone frames allowed. |
 | `stitch_overlap_enabled` | `true` | Overlap stitch check. |

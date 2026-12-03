@@ -27,7 +27,11 @@ class SanityPoseConfig:
     max_wrist_torso_dist: float = 2.75
     warmup_head_frac: float = 0.20
     warmup_min_frames: int = 4
-    max_limb_swap_frames: int = 0
+    # Un frame suelto con el brazo cruzando el cuerpo no tira el clip.
+    # Solo cuenta un swap si los hombros están separados (frente) y las DOS muñecas
+    # quedan en el lado contrario. Perfil / espaldas (hombros juntos) no cuenta.
+    max_limb_swap_frames: int = 3
+    min_shoulder_width_for_limb_swap: float = 0.40
     min_frames: int = 8
     # Brazo plegado / giro: codo-muñeca corto vs torso (perspectiva) sin ser glitch.
     min_bone_length_torso_ratio: float = 0.008
@@ -224,17 +228,22 @@ def _wrist_torso_dist(frame: np.ndarray, wrist_ix: int, torso_len: float) -> flo
     return float(np.linalg.norm(w - hip_mid) / tl)
 
 
-def _limb_swap_frame(frame: np.ndarray) -> bool:
-    """Muñeca izquierda más cerca del hombro derecho que del izquierdo (swap / glitch)."""
+def _limb_swap_frame(frame: np.ndarray, *, min_shoulder_width_ratio: float = 0.40) -> bool:
+    """Swap evidente: de frente, las dos muñecas en el hombro contrario.
+
+    Perfil o espaldas (hombros juntos en imagen) y un solo brazo cruzando el torso
+    no cuentan: es un alcance normal, no un esqueleto intercambiado.
+    """
+    swr = _shoulder_width_torso_ratio(frame)
+    if swr is None or swr < float(min_shoulder_width_ratio):
+        return False
     sl, sr = frame[SHOULDER_L], frame[SHOULDER_R]
     wl, wr = frame[WRIST_L], frame[WRIST_R]
     if not all(_finite_point(x) for x in (sl, sr, wl, wr)):
         return False
-    d_l = float(np.linalg.norm(wl - sl))
-    d_cross = float(np.linalg.norm(wl - sr))
-    d_r = float(np.linalg.norm(wr - sr))
-    d_cross_r = float(np.linalg.norm(wr - sl))
-    return d_cross < d_l * 0.65 or d_cross_r < d_r * 0.65
+    left_crossed = float(np.linalg.norm(wl - sr)) < float(np.linalg.norm(wl - sl)) * 0.65
+    right_crossed = float(np.linalg.norm(wr - sl)) < float(np.linalg.norm(wr - sr)) * 0.65
+    return left_crossed and right_crossed
 
 
 def _bone_lengths(frame: np.ndarray, torso_len: float) -> list[float]:
@@ -407,7 +416,9 @@ def evaluate_sanity_pose(
         hip_centers[i] = hip_mid
         torso_lens[i] = tl
         shoulder_mids[i] = _shoulder_mid(xy[i])
-        if track_start <= i < track_end_excl and _limb_swap_frame(xy[i]):
+        if track_start <= i < track_end_excl and _limb_swap_frame(
+            xy[i], min_shoulder_width_ratio=cfg.min_shoulder_width_for_limb_swap
+        ):
             limb_swaps += 1
         bones = _bone_lengths(xy[i], tl)
         if (
