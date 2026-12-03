@@ -2004,6 +2004,41 @@ def add_velocity(poses: np.ndarray) -> np.ndarray:
     return np.concatenate([poses, vel], axis=-1)
 
 
+def features_from_xy(
+    poses_xy: np.ndarray,
+    seq_len: int,
+    feature_contract: str = "v1",
+    joint_valid: Optional[np.ndarray] = None,
+) -> np.ndarray:
+    """xy (T, 8, 2) → (seq_len, F). v1 = xy+velocidad (32). v2 añade máscara por articulación (48)."""
+    xy = np.asarray(poses_xy[:, :8, :2], dtype=np.float32)
+    if str(feature_contract) != "v2":
+        out = add_velocity(normalize_sequence(xy))
+        out = temporal_resize(out, seq_len)
+        t, j, d = out.shape
+        return out.reshape(t, j * d)
+    valid = joint_valid
+    if valid is None or valid.shape[:2] != xy.shape[:2]:
+        valid = np.isfinite(xy).all(axis=-1)
+    valid = np.asarray(valid, dtype=bool)
+    xy = xy.copy()
+    xy[~valid] = 0.0
+    xy = normalize_sequence(xy)
+    xy[~valid] = 0.0
+    vel = np.zeros_like(xy)
+    both = valid[1:] & valid[:-1]
+    vel[1:][both] = xy[1:][both] - xy[:-1][both]
+    vm = np.zeros(valid.shape, dtype=np.float32)
+    vm[1:][both] = 1.0
+    feat = np.concatenate(
+        [xy, vel, valid.astype(np.float32)[..., None], vm[..., None]],
+        axis=-1,
+    )
+    feat = temporal_resize(feat, seq_len)
+    t, j, d = feat.shape
+    return feat.reshape(t, j * d)
+
+
 def temporal_resize(seq: np.ndarray, target_len: int) -> np.ndarray:
     """
     Redimensiona temporalmente una secuencia [T, ...] a [target_len, ...]
@@ -2051,7 +2086,9 @@ class PoseDataset(Dataset):
         train_deterministic_prob: float = TRAIN_DETERMINISTIC_PROB,
         use_deterministic_in_train: bool = True,
         per_uid_variants: Optional[Dict[str, List[Dict[str, Any]]]] = None,
+        feature_contract: str = "v1",
     ):
+        self.feature_contract = str(feature_contract or "v1")
         self.examples = examples
         self.label_to_idx = label_to_idx
         self.seq_len = seq_len
@@ -2093,11 +2130,18 @@ class PoseDataset(Dataset):
     def __getitem__(self, idx: int) -> Tuple[torch.Tensor, int]:
         ex = self.examples[idx]
         poses = np.load(ex.pose_path)  # [T, J, 2]
+        xy = np.asarray(poses[:, :8, :2], dtype=np.float32)
+        joint_valid = np.isfinite(xy).all(axis=-1)
         if ex.valid_mask_path is not None and ex.valid_mask_path.exists():
             valid_mask = np.load(ex.valid_mask_path)
-            poses = poses[valid_mask].copy()
-        if np.any(np.isnan(poses)):
-            poses = np.nan_to_num(poses, nan=0.0, posinf=0.0, neginf=0.0)
+            if valid_mask.ndim == 1 and len(valid_mask) == xy.shape[0]:
+                frame_ok = np.asarray(valid_mask).astype(bool)
+                if self.feature_contract == "v2":
+                    joint_valid = joint_valid & frame_ok[:, None]
+                else:
+                    xy = xy[frame_ok]
+                    joint_valid = joint_valid[frame_ok]
+        poses = np.nan_to_num(xy, nan=0.0, posinf=0.0, neginf=0.0)
 
         uid = _example_uid(ex)
         forced = getattr(ex, "forced_ops", None)
@@ -2120,12 +2164,10 @@ class PoseDataset(Dataset):
                     op_probs=self.augment_op_probs,
                     ranges=self.augment_ranges,
                 )
-            poses = normalize_sequence(poses)
-            poses = add_velocity(poses)
-            poses = temporal_resize(poses, self.seq_len)
-            t, j, d = poses.shape
-            poses = poses.reshape(t, j * d)
-            x = torch.from_numpy(poses.astype(np.float32))
+            flat = features_from_xy(
+                poses, self.seq_len, self.feature_contract, joint_valid if self.feature_contract == "v2" else None
+            )
+            x = torch.from_numpy(flat.astype(np.float32))
             y = self.label_to_idx[ex.label]
             return x, y
 
@@ -2157,12 +2199,10 @@ class PoseDataset(Dataset):
                     ranges=self.augment_ranges,
                 )
 
-        poses = normalize_sequence(poses)
-        poses = add_velocity(poses)  # [T, J, 4]
-        poses = temporal_resize(poses, self.seq_len)  # [seq_len, J, 4]
-        t, j, d = poses.shape
-        poses = poses.reshape(t, j * d)  # [seq_len, F]
-        x = torch.from_numpy(poses.astype(np.float32))  # [seq_len, F]
+        flat = features_from_xy(
+            poses, self.seq_len, self.feature_contract, joint_valid if self.feature_contract == "v2" else None
+        )
+        x = torch.from_numpy(flat.astype(np.float32))
         y = self.label_to_idx[ex.label]
         return x, y
 
@@ -3360,6 +3400,72 @@ def _binary_metrics_from_predictions(
     }
 
 
+def fpr_at_recall(
+    y_true: np.ndarray,
+    probs: np.ndarray,
+    target_recall: float,
+) -> Tuple[float, float, float]:
+    """Umbral de mayor score con recall >= objetivo. Devuelve (fpr, recall, threshold)."""
+    y = np.asarray(y_true).astype(np.int64).reshape(-1)
+    p = np.asarray(probs, dtype=np.float64).reshape(-1)
+    n_pos = int((y == 1).sum())
+    n_neg = int((y == 0).sum())
+    if n_pos == 0 or n_neg == 0 or len(y) == 0:
+        return 1.0, 0.0, 0.0
+    order = np.argsort(-p, kind="mergesort")
+    y_s = y[order]
+    p_s = p[order]
+    tp = 0
+    fp = 0
+    target = float(target_recall)
+    for i in range(len(y_s)):
+        if int(y_s[i]) == 1:
+            tp += 1
+        else:
+            fp += 1
+        rec = tp / n_pos
+        if rec + 1e-12 >= target:
+            return float(fp / n_neg), float(rec), float(p_s[i])
+    return 1.0, float(tp / n_pos), 0.0
+
+
+def _apply_positive_category_share(
+    weights: List[float],
+    train_ex: List[PoseExample],
+    training_plan: Optional[Dict[str, Any]],
+) -> List[float]:
+    """Reparte la masa de los positivos entre categorías de carpeta (p. ej. 6 al 80 %, 14 al 20 %)."""
+    shares_raw = ((training_plan or {}).get("sampler") or {}).get("positive_category_share") or {}
+    if not shares_raw:
+        return weights
+    shares = {int(k): float(v) for k, v in shares_raw.items()}
+    out = list(weights)
+    pos_idx = [i for i, ex in enumerate(train_ex) if int(ex.label) == 1]
+    if not pos_idx:
+        return out
+    by_cat: Dict[int, List[int]] = {}
+    for i in pos_idx:
+        by_cat.setdefault(_example_folder_category(train_ex[i]), []).append(i)
+    pos_mass = float(sum(out[i] for i in pos_idx))
+    new_pos: Dict[int, float] = {}
+    for cat, idxs in by_cat.items():
+        share = float(shares.get(int(cat), 0.0))
+        each = (share / len(idxs)) if idxs and share > 0 else 0.0
+        for i in idxs:
+            new_pos[i] = each
+    new_mass = float(sum(new_pos.values()))
+    if new_mass <= 0 or pos_mass <= 0:
+        return out
+    scale = pos_mass / new_mass
+    for i, w in new_pos.items():
+        out[i] = w * scale
+    print(
+        "[SAMPLER] positivos por categoría "
+        + ", ".join(f"{c}:{shares.get(c, 0):.2f} (n={len(ix)})" for c, ix in sorted(by_cat.items()))
+    )
+    return out
+
+
 def format_binary_metrics_line(binary_metrics: Dict[str, Any], prefix: str = "") -> str:
     parts = []
     for key, label in (
@@ -3390,6 +3496,7 @@ def evaluate_with_metrics(
     task: str = "multiclass",
     binary_softmax_threshold: float = DEFAULT_BINARY_SOFTMAX_THRESHOLD,
     binary_logit_margin: float = DEFAULT_BINARY_LOGIT_MARGIN,
+    keep_scores: bool = False,
 ) -> Tuple[float, float, Dict[str, Any]]:
     """
     Evalúa en un loader y devuelve:
@@ -3503,6 +3610,11 @@ def evaluate_with_metrics(
                 y_np, preds_logit_thr, pos_label=1
             ),
         }
+        if keep_scores:
+            metrics["_scores"] = {
+                "y": y_np.astype(int).tolist(),
+                "probs": probs_pos.astype(float).tolist(),
+            }
 
     if task == "multiclass" and num_classes > 2:
         metrics["per_class_accuracy_pct"] = {
@@ -3695,6 +3807,35 @@ def build_datasets_and_loaders(
             float(speed_cfg.get("max", AUGMENT_SPEED_FACTOR_HI)),
         ),
     }
+    feature_contract = str((training_plan or {}).get("feature_contract") or "v1")
+    aug_policy = str(((training_plan or {}).get("selection") or {}).get("augment_policy") or "")
+    aug_op_probs = {
+        "mirror": 0.26,
+        "rotate": 0.24,
+        "scale": 0.14,
+        "shift": 0.14,
+        "noise": 0.08,
+        "speed": 0.14,
+    }
+    if aug_policy == "online_claude":
+        aug_ranges = {
+            "rotate_degrees": (-8.0, 8.0),
+            "scale_percentage": (90.0, 110.0),
+            "shift_dx": (-0.05, 0.05),
+            "shift_dy": (-0.05, 0.05),
+            "noise_sigma_x": (0.0, 0.01),
+            "noise_sigma_y": (0.0, 0.01),
+            "speed_factor": (1.0, 1.0),
+        }
+        aug_op_probs = {
+            "mirror": 0.34,
+            "rotate": 0.22,
+            "scale": 0.16,
+            "shift": 0.16,
+            "noise": 0.12,
+            "speed": 0.0,
+        }
+        print(f"[AUG] online Claude | contrato={feature_contract} | sin speed ni copias materializadas")
 
     cat_aug_path = Path(category_aug_config_path or DEFAULT_CATEGORY_AUGMENTATION_CONFIG_PATH)
     if training_plan is not None and training_plan.get("category_augmentation_config"):
@@ -3824,15 +3965,9 @@ def build_datasets_and_loaders(
         augment_on_the_fly=augment_on_the_fly,
         augment_prob=augment_prob,
         augment_max_ops=augment_max_ops,
-        augment_op_probs={
-            "mirror": 0.26,
-            "rotate": 0.24,
-            "scale": 0.14,
-            "shift": 0.14,
-            "noise": 0.08,
-            "speed": 0.14,
-        },
+        augment_op_probs=aug_op_probs,
         augment_ranges=aug_ranges,
+        feature_contract=feature_contract,
         augment_seed=augment_seed,
         dataset_split="train",
         deterministic_variants=det_specs,
@@ -3849,6 +3984,7 @@ def build_datasets_and_loaders(
         deterministic_variants=det_specs,
         augment_seed=augment_seed,
         per_uid_variants=per_uid_map,
+        feature_contract=feature_contract,
     )
     test_ds = PoseDataset(
         test_ex,
@@ -3859,6 +3995,7 @@ def build_datasets_and_loaders(
         deterministic_variants=det_specs,
         augment_seed=augment_seed,
         per_uid_variants=per_uid_map,
+        feature_contract=feature_contract,
     )
 
     def _hard_negative_uid_boost_weights(base_weights: Optional[List[float]] = None) -> Optional[List[float]]:
@@ -3890,6 +4027,7 @@ def build_datasets_and_loaders(
             class_weights = {0: 1.0 / count0, 1: 1.0 / count1}
             sample_weights = [class_weights[v] for v in train_labels]
             sample_weights = _hard_negative_uid_boost_weights(sample_weights) or sample_weights
+            sample_weights = _apply_positive_category_share(sample_weights, train_ex, training_plan)
             sampler = WeightedRandomSampler(
                 sample_weights,
                 num_samples=len(sample_weights),
@@ -3932,6 +4070,7 @@ def build_datasets_and_loaders(
             class_weights = {0: p_neg / count0, 1: p_pos / count1}
             sample_weights = [class_weights[v] for v in train_labels]
             sample_weights = _hard_negative_uid_boost_weights(sample_weights) or sample_weights
+            sample_weights = _apply_positive_category_share(sample_weights, train_ex, training_plan)
             sampler = WeightedRandomSampler(sample_weights, num_samples=len(sample_weights), replacement=True)
             train_loader = DataLoader(
                 train_ds,
@@ -4045,6 +4184,11 @@ def build_model(arch: str, input_dim: int, num_classes: int, cfg: Dict[str, Any]
             dropout=cfg.get("dropout", 0.1),
         )
     if arch == "stgcn":
+        if int(input_dim) != 32:
+            raise ValueError(
+                f"ST-GCN del catálogo espera 32 features (8 joints × xy+velocidad), recibido {input_dim}. "
+                "No entra en el contrato v2."
+            )
         return PoseSTGCNClassifier(
             input_dim=input_dim,
             num_classes=num_classes,
@@ -4215,6 +4359,15 @@ def run_experiment(
     binary_logit_margin: float = DEFAULT_BINARY_LOGIT_MARGIN,
     hard_negative_uid_manifest: Optional[Path] = None,
     hard_negative_uid_weight: float = 3.0,
+    checkpoint_metric: str = "val_acc",
+    target_recall: float = 0.80,
+    early_stop_patience: Optional[int] = None,
+    smooth_epochs: int = 3,
+    init_seed: Optional[int] = None,
+    optimizer_name: str = "adam",
+    lr_schedule: Optional[str] = None,
+    eta_min: float = 1e-5,
+    checkpoint_filename: Optional[str] = None,
 ) -> Dict[str, Any]:
     t_exp0 = time.perf_counter()
     print("\n" + "=" * 80)
@@ -4230,6 +4383,14 @@ def run_experiment(
         epochs = max(1, int(raw_ep))
         print(f"[DEBUG] Épocas de este experimento: {epochs}", flush=True)
     pose_source = pose_source_override or cfg.get("pose_source", "filtered")
+
+    if init_seed is not None:
+        random.seed(int(init_seed))
+        np.random.seed(int(init_seed))
+        torch.manual_seed(int(init_seed))
+        if torch.cuda.is_available():
+            torch.cuda.manual_seed_all(int(init_seed))
+        print(f"[SEED] {int(init_seed)}")
 
     hard_negative_uid_set: Optional[set] = None
     hn_weight = float(hard_negative_uid_weight)
@@ -4298,11 +4459,26 @@ def run_experiment(
 
     model = build_model(cfg["arch"], input_dim, num_classes, cfg).to(device)
     criterion = nn.CrossEntropyLoss()
-    optimizer = torch.optim.Adam(model.parameters(), lr=lr, weight_decay=cfg.get("weight_decay", 0.0))
+    opt_name = str(optimizer_name or "adam").lower()
+    if opt_name == "adamw":
+        optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=cfg.get("weight_decay", 0.0))
+    else:
+        optimizer = torch.optim.Adam(model.parameters(), lr=lr, weight_decay=cfg.get("weight_decay", 0.0))
+    scheduler = None
+    if str(lr_schedule or "").lower() == "cosine":
+        scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
+            optimizer, T_max=max(1, int(epochs)), eta_min=float(eta_min)
+        )
+        print(f"[OPT] {opt_name} lr={lr} schedule=cosine eta_min={float(eta_min)}")
 
+    use_fpr = str(checkpoint_metric) == "fpr_at_recall"
     best_val_acc = 0.0
+    best_score: Optional[float] = None
+    best_fpr_info: Optional[Dict[str, float]] = None
     best_state = None
     history = []
+    stall = 0
+    smooth_buf: List[float] = []
 
     for epoch in range(1, epochs + 1):
         in_ssl_warmup = epoch <= int(max(0, ssl_warmup_epochs))
@@ -4331,8 +4507,31 @@ def run_experiment(
             criterion,
             device,
             num_classes=num_classes,
+            keep_scores=use_fpr,
             **eval_kwargs,
         )
+        fpr_info = None
+        if use_fpr:
+            scores = val_metrics.pop("_scores", None) or {}
+            fpr, rec, thr = fpr_at_recall(
+                np.asarray(scores.get("y") or []),
+                np.asarray(scores.get("probs") or []),
+                float(target_recall),
+            )
+            if rec + 1e-9 >= float(target_recall):
+                raw_score = float(fpr)
+            else:
+                raw_score = 1.0 + (float(target_recall) - float(rec))
+            smooth_buf.append(raw_score)
+            k = max(1, int(smooth_epochs))
+            select_score = float(np.mean(smooth_buf[-k:]))
+            fpr_info = {
+                "fpr": float(fpr),
+                "recall": float(rec),
+                "threshold": float(thr),
+                "select_score": select_score,
+            }
+            val_metrics["fpr_at_recall"] = dict(fpr_info)
         val_msg = (
             f"[Exp {exp_id:02d}] Epoch {epoch:03d} | "
             f"train_loss={train_loss:.4f} | val_loss={val_loss:.4f} | val_acc={val_acc:.4f}"
@@ -4352,6 +4551,12 @@ def run_experiment(
                     val_msg += " | " + " ".join(acc_parts[:8])
                     if len(acc_parts) > 8:
                         val_msg += " ..."
+        if use_fpr and fpr_info is not None:
+            val_msg += (
+                f" | FPR@{float(target_recall):.0%}={fpr_info['fpr']:.4f}"
+                f" rec={fpr_info['recall']:.3f} thr={fpr_info['threshold']:.3f}"
+                f" sel={fpr_info['select_score']:.4f}"
+            )
         print(val_msg)
         history.append(
             {
@@ -4362,13 +4567,39 @@ def run_experiment(
                 "val_metrics": val_metrics,
             }
         )
-        if val_acc > best_val_acc:
+        if use_fpr and fpr_info is not None:
+            if best_score is None or float(fpr_info["select_score"]) < float(best_score) - 1e-6:
+                best_score = float(fpr_info["select_score"])
+                best_val_acc = val_acc
+                best_fpr_info = dict(fpr_info)
+                best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+                stall = 0
+            else:
+                stall += 1
+            if early_stop_patience is not None and stall >= int(early_stop_patience):
+                print(
+                    f"[Exp {exp_id:02d}] Early stop en época {epoch} "
+                    f"(paciencia {int(early_stop_patience)})"
+                )
+                if scheduler is not None:
+                    scheduler.step()
+                break
+        elif val_acc > best_val_acc:
             best_val_acc = val_acc
             best_state = model.state_dict()
+        if scheduler is not None:
+            scheduler.step()
 
     if best_state is not None:
         model.load_state_dict(best_state)
-        print(f"[Exp {exp_id:02d}] Mejor val_acc: {best_val_acc:.4f}")
+        if use_fpr and best_fpr_info is not None:
+            print(
+                f"[Exp {exp_id:02d}] Mejor FPR@{float(target_recall):.0%} "
+                f"sel={best_fpr_info['select_score']:.4f} "
+                f"fpr={best_fpr_info['fpr']:.4f} rec={best_fpr_info['recall']:.3f}"
+            )
+        else:
+            print(f"[Exp {exp_id:02d}] Mejor val_acc: {best_val_acc:.4f}")
 
     test_loss, test_acc, test_metrics = evaluate_with_metrics(
         model,
@@ -4416,7 +4647,7 @@ def run_experiment(
             base_msg += f" | {extra}"
     print(base_msg)
 
-    save_path = models_dir / f"modelo_{exp_id:02d}.pt"
+    save_path = models_dir / (checkpoint_filename or f"modelo_{exp_id:02d}.pt")
 
     checkpoint = {
         "model_state_dict": model.state_dict(),
@@ -4430,6 +4661,8 @@ def run_experiment(
         "num_classes": num_classes,
         "metrics": {
             "best_val_acc": float(best_val_acc),
+            "checkpoint_metric": str(checkpoint_metric),
+            "best_fpr_at_recall": best_fpr_info,
             "test_loss": float(test_loss),
             "test_acc": float(test_acc),
             "test_macro_f1": float(macro_f1),
@@ -4510,6 +4743,8 @@ def run_experiment(
         "config": cfg,
         "wall_time_s": wall_s,
         "best_val_acc": float(best_val_acc),
+        "best_fpr_at_recall": best_fpr_info,
+        "checkpoint_metric": str(checkpoint_metric),
         "test_loss": float(test_loss),
         "test_acc": float(test_acc),
         "test_macro_f1": float(macro_f1),

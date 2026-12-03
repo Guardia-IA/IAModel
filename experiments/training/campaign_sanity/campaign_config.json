@@ -1,0 +1,105 @@
+{
+  "version": 2,
+  "description": "campaign_sanity: cola completa. Filtro on/off, features v1 y v2, aumento online, modelos 49, 53, 11 y ST-GCN 31.",
+  "single_user_only": true,
+  "robbery_class": 6,
+  "robbery_classes": [6, 14],
+  "interactions_per_day": 1000,
+  "target_recall_pct": 80.0,
+  "recall_floor_pct": 75.0,
+  "target_fp_rate_pct": 1.0,
+  "parallelism": {
+    "max_parallel_jobs": 2,
+    "cuda_device_index": 0,
+    "dataloader_workers": 2
+  },
+  "experiment_ids": [49, 53, 11, 31],
+  "binary_experiment_ids": [49, 53, 11, 31],
+  "multiclass_experiment_ids": [],
+  "sanity": {
+    "enabled": true,
+    "version": "v1",
+    "split_seed": 49,
+    "fps_target": 12.0,
+    "fps_tolerance": 0.05,
+    "reference_pass": 19717,
+    "reference_fail": 4020,
+    "split_ratios": {"train": 0.8, "val": 0.1, "test": 0.1}
+  },
+  "selection": {
+    "checkpoint_metric": "fpr_at_recall",
+    "target_recall": 0.8,
+    "patience": 8,
+    "smooth_epochs": 3,
+    "epochs": 40,
+    "lr": 0.001,
+    "weight_decay": 0.01,
+    "optimizer": "adamw",
+    "lr_schedule": "cosine",
+    "eta_min": 1e-5,
+    "seeds": [1, 2, 3],
+    "augment": true,
+    "augment_policy": "online_claude",
+    "positive_category_share": {"6": 0.8, "14": 0.2},
+    "replay_window_frames": 96,
+    "replay_stride_frames": 48
+  },
+  "threshold_sweep": {
+    "softmax_min": 0.5,
+    "softmax_max": 0.98,
+    "softmax_step": 0.02,
+    "logit_margin_min": -0.5,
+    "logit_margin_max": 2.0,
+    "logit_margin_step": 0.25
+  },
+  "ensemble": {
+    "rules": ["mean"],
+    "max_triplets": 0,
+    "top_n": 2,
+    "candidates_note": "La validación compara la media de 49, 49+53 y 49+11 al 80 % de recall."
+  },
+  "aug_profiles": {
+    "sanity_v1": {
+      "negative_to_robbery_ratio": 4.0,
+      "fp_hardened": false,
+      "train_opts": {
+        "loss_type": "ce",
+        "hard_negative_mining": false,
+        "maintain_class_ratio": true,
+        "target_neg_pos_ratio": 4.0
+      }
+    }
+  },
+  "cells": [
+    {
+      "id": "bin_full_s0",
+      "task": "binary",
+      "pose_source": "full",
+      "class_map_id": "full",
+      "aug_profile": "sanity_v1",
+      "sanity_gate": false,
+      "feature_contract": "v1",
+      "experiment_ids": [49, 53, 11, 31]
+    },
+    {
+      "id": "bin_full_s1",
+      "task": "binary",
+      "pose_source": "full",
+      "class_map_id": "full",
+      "aug_profile": "sanity_v1",
+      "sanity_gate": true,
+      "feature_contract": "v1",
+      "experiment_ids": [49, 53, 11, 31]
+    },
+    {
+      "id": "bin_full_s1_v2",
+      "task": "binary",
+      "pose_source": "full",
+      "class_map_id": "full",
+      "aug_profile": "sanity_v1",
+      "sanity_gate": true,
+      "feature_contract": "v2",
+      "experiment_ids": [49, 53, 11]
+    }
+  ]
+}
