@@ -44,21 +44,40 @@ def _log(msg: str, *, err: bool = False) -> None:
 IAMODEL_DIR = Path(__file__).resolve().parents[1]
 SANITY_DIR = Path(__file__).resolve().parent
 TRAINING_DIR = IAMODEL_DIR / "experiments" / "training"
-if str(TRAINING_DIR) not in sys.path:
-    sys.path.insert(0, str(TRAINING_DIR))
 
-from model_config import (  # noqa: E402
-    MAX_OCCLUSION_RATIO,
-    MIN_CLIP_SECONDS,
-    MIN_VALID_FRAMES,
-    MIN_VALID_PCT,
-)
-from train_model_operations import (  # noqa: E402
-    MIN_SEQ_LEN,
-    _parse_category_dir_name,
-    _user_quality_ok,
-    _to_int,
-)
+_TRAINING = None
+
+
+def _training():
+    """Import perezoso (train_model_operations tarda; no bloquear el primer print)."""
+    global _TRAINING
+    if _TRAINING is None:
+        if str(TRAINING_DIR) not in sys.path:
+            sys.path.insert(0, str(TRAINING_DIR))
+        from model_config import (  # noqa: WPS433
+            MAX_OCCLUSION_RATIO,
+            MIN_CLIP_SECONDS,
+            MIN_VALID_FRAMES,
+            MIN_VALID_PCT,
+        )
+        from train_model_operations import (  # noqa: WPS433
+            MIN_SEQ_LEN,
+            _parse_category_dir_name,
+            _user_quality_ok,
+            _to_int,
+        )
+
+        _TRAINING = {
+            "MAX_OCCLUSION_RATIO": MAX_OCCLUSION_RATIO,
+            "MIN_CLIP_SECONDS": MIN_CLIP_SECONDS,
+            "MIN_VALID_FRAMES": MIN_VALID_FRAMES,
+            "MIN_VALID_PCT": MIN_VALID_PCT,
+            "MIN_SEQ_LEN": MIN_SEQ_LEN,
+            "_parse_category_dir_name": _parse_category_dir_name,
+            "_user_quality_ok": _user_quality_ok,
+            "_to_int": _to_int,
+        }
+    return _TRAINING
 
 
 def _load_sanity_module():
@@ -98,6 +117,8 @@ def _collect_clip_dirs(
     progress_every: int = 250,
 ) -> list[tuple[int, str, Path]]:
     """(folder_cat, cat_str, clip_dir) sorted."""
+    tr = _training()
+    parse_cat = tr["_parse_category_dir_name"]
     out: list[tuple[int, str, Path]] = []
     if not data_root.is_dir():
         raise SystemExit(f"No existe data_root: {data_root}")
@@ -107,7 +128,7 @@ def _collect_clip_dirs(
     _log(f"[escaneo] {len(cat_dirs)} carpetas en la raíz (nombres numéricos = categorías)")
     for ci, cat_dir in enumerate(cat_dirs, start=1):
         cat_str = cat_dir.name
-        folder_cat = _parse_category_dir_name(cat_str)
+        folder_cat = parse_cat(cat_str)
         if folder_cat is None:
             _log(f"[escaneo]   omitida (no es cat): {cat_str}")
             continue
@@ -205,9 +226,10 @@ def _evaluate_user(
     evaluate_sanity_pose: Any,
     sanity_config: Any,
 ) -> tuple[bool, str, bool | None, str | None]:
-    """
-    Returns (quality_ok, quality_reason, sanity_ok|None, sanity_fail_reason).
-  """
+    """Returns (quality_ok, quality_reason, sanity_ok|None, sanity_fail_reason)."""
+    tr = _training()
+    MIN_SEQ_LEN = tr["MIN_SEQ_LEN"]
+    _user_quality_ok = tr["_user_quality_ok"]
     train_path, train_kind = _resolve_poses_path(user_dir, pose_source)
     if train_path is None:
         return False, train_kind, None, None
@@ -263,14 +285,31 @@ def _evaluate_user(
     return True, "ok", bool(ok), (None if ok else str(fr or "unknown"))
 
 
+def _heartbeat_line(stats: RunStats, *, idx: int, total: int, elapsed: float) -> str:
+    rate = idx / max(elapsed, 1e-6)
+    eta = _fmt_eta((total - idx) / max(rate, 1e-6))
+    return (
+        f"[pulse] {idx}/{total} ETA {eta} | "
+        f"calidad_ok={stats.quality_ok} sanity_pass={stats.sanity_pass} "
+        f"sanity_fail={stats.sanity_fail} | "
+        f"{rate:.1f} clips/s"
+    )
+
+
 def run_scan(args: argparse.Namespace) -> RunStats:
+    _log("[carga] importando train_model_operations (puede tardar 30–90 s)…")
+    t_imp = time.monotonic()
+    _training()
+    _log(f"[carga] train listo en {_fmt_eta(time.monotonic() - t_imp)}")
+    _log("[carga] cargando sanity_pose…")
     sanity_mod = _load_sanity_module()
     evaluate_sanity_pose = sanity_mod.evaluate_sanity_pose
     SanityPoseConfig = sanity_mod.SanityPoseConfig
     sanity_cfg = SanityPoseConfig()
+    _log(f"[carga] módulos listos en {_fmt_eta(time.monotonic() - t_imp)}")
 
     data_root = Path(args.data_root).resolve()
-    all_clips_full = _collect_clip_dirs(data_root)
+    all_clips_full = _collect_clip_dirs(data_root, progress_every=int(args.scan_progress_every))
     inventory = _inventory_by_category(all_clips_full)
     clips_to_process = all_clips_full
     if args.debug and args.debug > 0:
@@ -284,22 +323,26 @@ def run_scan(args: argparse.Namespace) -> RunStats:
 
     total = len(clips_to_process)
     t0 = time.monotonic()
-    print(f"[inicio] data_root={data_root}", flush=True)
-    print(f"[inventario] clip_dirs en corpus: {len(all_clips_full)}", flush=True)
+    verbose = not args.quiet
+    heartbeat = max(1, int(args.heartbeat_every))
+    prev_cat: str | None = None
+
+    _log(f"[inicio] data_root={data_root}")
+    _log(f"[inventario] clip_dirs en corpus: {len(all_clips_full)}")
     for cat in sorted(inventory.keys()):
-        print(f"[inventario]   cat {cat:>3}: {inventory[cat]:6d}", flush=True)
+        _log(f"[inventario]   cat {cat:>3}: {inventory[cat]:6d}")
     if args.debug and args.debug > 0:
-        print(f"[inicio] modo debug: evaluando solo {total} clip_dirs", flush=True)
+        _log(f"[inicio] modo debug: evaluando solo {total} clip_dirs")
     else:
-        print(f"[inicio] clip_dirs a evaluar: {total}", flush=True)
-    print(
+        _log(f"[inicio] clip_dirs a evaluar: {total}")
+    _log(
         f"[filtros] single_user_only={args.single_user_only} pose_source={args.pose_source} "
         f"min_clip_s={args.min_clip_seconds} min_valid_frames={args.min_valid_frames} "
-        f"min_valid_pct={args.min_valid_pct} max_occlusion={args.max_occlusion_ratio}",
-        flush=True,
+        f"min_valid_pct={args.min_valid_pct} max_occlusion={args.max_occlusion_ratio}"
     )
-    print(f"[sanity] SanityPoseConfig pilot defaults (ver SANITY_POSE_FILTER.md)", flush=True)
-    print("-" * 72, flush=True)
+    _log("[sanity] SanityPoseConfig pilot defaults (ver SANITY_POSE_FILTER.md)")
+    _log("-" * 72)
+    _log("[eval] comenzando evaluación clip a clip…")
 
     for idx, (folder_cat, cat_str, clip_dir) in enumerate(clips_to_process, start=1):
         clip_name = clip_dir.name
@@ -309,17 +352,24 @@ def run_scan(args: argparse.Namespace) -> RunStats:
         remaining = (total - idx) / max(rate, 1e-6)
         eta = _fmt_eta(remaining)
 
+        if cat_str != prev_cat:
+            _log(f"[eval] >>> categoría {cat_str} (cat {folder_cat}) <<<")
+            prev_cat = cat_str
+
+        if idx == 1 or idx % heartbeat == 0 or idx == total:
+            _log(_heartbeat_line(stats, idx=idx, total=total, elapsed=elapsed))
+
         if not meta_path.is_file():
             stats.quality_fail["no_meta_json"] += 1
             stats.quality_fail_by_cat[folder_cat]["no_meta_json"] += 1
             stats.rows.append(
                 ClipEval(folder_cat, cat_str, clip_name, None, "skip", "no_meta_json")
             )
-            print(
-                f"[{idx:6d}/{total}] ETA {eta} | cat {cat_str:>4} | {clip_name[:48]:48} | "
-                f"SKIP no meta.json",
-                flush=True,
-            )
+            if verbose:
+                _log(
+                    f"[{idx:6d}/{total}] ETA {eta} | cat {cat_str:>4} | "
+                    f"{clip_name[:48]:48} | SKIP no meta.json"
+                )
             continue
 
         try:
@@ -327,36 +377,36 @@ def run_scan(args: argparse.Namespace) -> RunStats:
         except json.JSONDecodeError:
             stats.quality_fail["bad_meta_json"] += 1
             stats.quality_fail_by_cat[folder_cat]["bad_meta_json"] += 1
-            print(
-                f"[{idx:6d}/{total}] ETA {eta} | cat {cat_str:>4} | {clip_name[:48]:48} | "
-                f"SKIP bad meta.json",
-                flush=True,
-            )
+            if verbose:
+                _log(
+                    f"[{idx:6d}/{total}] ETA {eta} | cat {cat_str:>4} | "
+                    f"{clip_name[:48]:48} | SKIP bad meta.json"
+                )
             continue
 
         users = meta.get("users") or []
         if not users:
             stats.quality_fail["no_users"] += 1
             stats.quality_fail_by_cat[folder_cat]["no_users"] += 1
-            print(
-                f"[{idx:6d}/{total}] ETA {eta} | cat {cat_str:>4} | {clip_name[:48]:48} | "
-                f"SKIP no users",
-                flush=True,
-            )
+            if verbose:
+                _log(
+                    f"[{idx:6d}/{total}] ETA {eta} | cat {cat_str:>4} | "
+                    f"{clip_name[:48]:48} | SKIP no users"
+                )
             continue
 
         if args.single_user_only and len(users) != 1:
             stats.quality_fail["multi_user"] += 1
             stats.quality_fail_by_cat[folder_cat]["multi_user"] += 1
-            print(
-                f"[{idx:6d}/{total}] ETA {eta} | cat {cat_str:>4} | {clip_name[:48]:48} | "
-                f"QUALITY FAIL multi_user (n={len(users)})",
-                flush=True,
-            )
+            if verbose:
+                _log(
+                    f"[{idx:6d}/{total}] ETA {eta} | cat {cat_str:>4} | "
+                    f"{clip_name[:48]:48} | QUALITY FAIL multi_user (n={len(users)})"
+                )
             continue
 
         for user in users:
-            track_id = _to_int(user.get("track_id"), default=-1)
+            track_id = _training()["_to_int"](user.get("track_id"), default=-1)
             if track_id < 0:
                 stats.quality_fail["missing_track_id"] += 1
                 stats.quality_fail_by_cat[folder_cat]["missing_track_id"] += 1
@@ -378,11 +428,11 @@ def run_scan(args: argparse.Namespace) -> RunStats:
             if not q_ok:
                 stats.quality_fail[q_reason] += 1
                 stats.quality_fail_by_cat[folder_cat][q_reason] += 1
-                print(
-                    f"[{idx:6d}/{total}] ETA {eta} | cat {cat_str:>4} | "
-                    f"{clip_name[:40]:40} u{track_id} | QUALITY FAIL {q_reason}",
-                    flush=True,
-                )
+                if verbose:
+                    _log(
+                        f"[{idx:6d}/{total}] ETA {eta} | cat {cat_str:>4} | "
+                        f"{clip_name[:40]:40} u{track_id} | QUALITY FAIL {q_reason}"
+                    )
                 stats.rows.append(
                     ClipEval(
                         folder_cat, cat_str, clip_name, track_id, "quality_reject", q_reason
@@ -394,21 +444,21 @@ def run_scan(args: argparse.Namespace) -> RunStats:
             if s_ok is True:
                 stats.sanity_pass += 1
                 stats.sanity_pass_by_cat[folder_cat] += 1
-                print(
-                    f"[{idx:6d}/{total}] ETA {eta} | cat {cat_str:>4} | "
-                    f"{clip_name[:40]:40} u{track_id} | sanity OK",
-                    flush=True,
-                )
+                if verbose:
+                    _log(
+                        f"[{idx:6d}/{total}] ETA {eta} | cat {cat_str:>4} | "
+                        f"{clip_name[:40]:40} u{track_id} | sanity OK"
+                    )
                 stats.rows.append(ClipEval(folder_cat, cat_str, clip_name, track_id, "sanity_pass"))
             elif s_ok is False:
                 stats.sanity_fail += 1
                 stats.sanity_fail_by_cat[folder_cat] += 1
                 reason = s_reason or "unknown"
                 stats.sanity_fail_reasons[reason] += 1
-                print(
+                # Siempre mostrar fallos de sanity (aunque --quiet)
+                _log(
                     f"[{idx:6d}/{total}] ETA {eta} | cat {cat_str:>4} | "
-                    f"{clip_name[:40]:40} u{track_id} | SANITY FAIL {reason}",
-                    flush=True,
+                    f"{clip_name[:40]:40} u{track_id} | SANITY FAIL {reason}"
                 )
                 stats.rows.append(
                     ClipEval(
@@ -422,11 +472,11 @@ def run_scan(args: argparse.Namespace) -> RunStats:
                 )
             else:
                 stats.quality_fail["sanity_skipped"] += 1
-                print(
-                    f"[{idx:6d}/{total}] ETA {eta} | cat {cat_str:>4} | "
-                    f"{clip_name[:40]:40} u{track_id} | sanity SKIP ({s_reason})",
-                    flush=True,
-                )
+                if verbose:
+                    _log(
+                        f"[{idx:6d}/{total}] ETA {eta} | cat {cat_str:>4} | "
+                        f"{clip_name[:40]:40} u{track_id} | sanity SKIP ({s_reason})"
+                    )
 
     return stats
 
@@ -479,6 +529,10 @@ def _print_summary(stats: RunStats, data_root: Path) -> None:
 
 
 def main() -> int:
+    _log("=" * 72)
+    _log("preflight_sanity_data_result — arranque")
+    _log("Tip SSH: python3 -u preflight_sanity_data_result.py ...")
+    _log("=" * 72)
     ap = argparse.ArgumentParser(
         description="Inventario data_result + calidad collect + sanity_pose"
     )
@@ -507,11 +561,29 @@ def main() -> int:
         default=True,
         help="Rechazar clips con más de un user en meta (default: true)",
     )
-    ap.add_argument("--min-clip-seconds", type=float, default=MIN_CLIP_SECONDS)
-    ap.add_argument("--min-valid-frames", type=int, default=MIN_VALID_FRAMES)
-    ap.add_argument("--min-valid-pct", type=float, default=MIN_VALID_PCT)
-    ap.add_argument("--max-occlusion-ratio", type=float, default=MAX_OCCLUSION_RATIO)
+    # Defaults numéricos = model_config (0 / 0 / 0 / 90); no importar train aquí.
+    ap.add_argument("--min-clip-seconds", type=float, default=0.0)
+    ap.add_argument("--min-valid-frames", type=int, default=0)
+    ap.add_argument("--min-valid-pct", type=float, default=0.0)
+    ap.add_argument("--max-occlusion-ratio", type=float, default=90.0)
     ap.add_argument("--json-out", type=Path, default=None, help="Volcar resumen y filas detalle")
+    ap.add_argument(
+        "--heartbeat-every",
+        type=int,
+        default=50,
+        help="Cada N clips imprime resumen [pulse] con ETA (default 50)",
+    )
+    ap.add_argument(
+        "--scan-progress-every",
+        type=int,
+        default=250,
+        help="Durante inventario, log cada N clips por categoría (default 250)",
+    )
+    ap.add_argument(
+        "--quiet",
+        action="store_true",
+        help="Solo pulse + sanity FAIL (sin línea por cada clip OK)",
+    )
     args = ap.parse_args()
 
     stats = run_scan(args)
@@ -546,7 +618,7 @@ def main() -> int:
         }
         args.json_out.parent.mkdir(parents=True, exist_ok=True)
         args.json_out.write_text(json.dumps(payload, indent=2), encoding="utf-8")
-        print(f"[json] escrito {args.json_out}", flush=True)
+        _log(f"[json] escrito {args.json_out}")
 
     return 0
 
