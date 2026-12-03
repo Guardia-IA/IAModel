@@ -19,7 +19,8 @@ Re-extracción previa (no llama a Triton):
 Lista FAIL (CSV de export_sanity_fail_sample_csv.py):
   python3 -u scripts/c1_pose_debug_viewer.py \\
     --playlist-csv ../../sanity/sanity_fail_sample_100.csv --skip-extract
-  # Atajos: Espacio = play/pausa · P/N = clip · F = ir al frame FAIL · Q = salir
+  # Atajos: Espacio = play/pausa · P/N = clip · F = FAIL · Q = salir
+  # Barra superior: ruta vídeo editable · Copiar vídeo/clip/poses.npy · Ctrl+A en el campo vídeo
 """
 from __future__ import annotations
 
@@ -616,6 +617,23 @@ def _export_frames(
     _log(f"[export] frames sospechosos: {len(bad)} → bad_frames.txt")
 
 
+def _clip_paths_for_bundle(video: Path, bundle: dict) -> dict[str, str]:
+    user_dir = Path(bundle["user_dir"]).resolve()
+    clip_dir = user_dir.parent
+    out = {
+        "video": str(video.resolve()),
+        "clip_dir": str(clip_dir),
+        "user_dir": str(user_dir),
+        "poses_npy": str(user_dir / "poses.npy"),
+        "poses_full": str(user_dir / "poses_full.npy"),
+        "valid_mask": str(user_dir / "valid_mask.npy"),
+    }
+    meta_p = clip_dir / "meta.json"
+    if meta_p.is_file():
+        out["meta_json"] = str(meta_p)
+    return out
+
+
 def _load_playlist_csv(path: Path) -> list[dict[str, str]]:
     path = path.expanduser().resolve()
     if not path.is_file():
@@ -688,12 +706,66 @@ def run_tk(
     root.title(title)
     root.geometry("1200x720")
 
+    clip_paths = _clip_paths_for_bundle(video, bundle)
+
     frm_top = tk.Frame(root)
     frm_top.pack(fill=tk.X, padx=8, pady=4)
-    top_line = str(bundle["user_dir"])
+    top_line = clip_paths["user_dir"]
     if playlist_meta and playlist_meta.get("sanity_fail_reason"):
         top_line += f"  |  FAIL: {playlist_meta['sanity_fail_reason']}"
-    tk.Label(frm_top, text=top_line, anchor="w").pack(side=tk.LEFT)
+    tk.Label(frm_top, text=top_line, anchor="w").pack(side=tk.LEFT, fill=tk.X, expand=True)
+
+    frm_video = tk.Frame(root)
+    frm_video.pack(fill=tk.X, padx=8, pady=(0, 4))
+    tk.Label(frm_video, text="Vídeo:", width=6, anchor="w").pack(side=tk.LEFT)
+    var_video = tk.StringVar(value=clip_paths["video"])
+    ent_video = tk.Entry(frm_video, textvariable=var_video, font=("DejaVu Sans Mono", 9))
+    ent_video.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 4))
+    lbl_copy_ok = tk.Label(frm_video, text="", fg="#2a7", width=18, anchor="w")
+
+    def _copy_to_clipboard(text: str, label: str) -> None:
+        if not text:
+            lbl_copy_ok.config(text="(vacío)", fg="#a52")
+            return
+        try:
+            root.clipboard_clear()
+            root.clipboard_append(text)
+            root.update_idletasks()
+            lbl_copy_ok.config(text=f"Copiado: {label}", fg="#2a7")
+            _log(f"[clipboard] {label}: {text}")
+        except tk.TclError as exc:
+            lbl_copy_ok.config(text="clipboard falló", fg="#a52")
+            _log(f"[clipboard] error: {exc}")
+
+    def _select_all_video(_event=None):
+        ent_video.select_range(0, tk.END)
+        ent_video.icursor(tk.END)
+        return "break"
+
+    ent_video.bind("<Control-a>", _select_all_video)
+    ent_video.bind("<Control-A>", _select_all_video)
+
+    tk.Button(
+        frm_video,
+        text="Copiar vídeo",
+        command=lambda: _copy_to_clipboard(clip_paths["video"], "vídeo"),
+    ).pack(side=tk.LEFT, padx=2)
+    tk.Button(
+        frm_video,
+        text="Copiar clip",
+        command=lambda: _copy_to_clipboard(clip_paths["clip_dir"], "clip_dir"),
+    ).pack(side=tk.LEFT, padx=2)
+    tk.Button(
+        frm_video,
+        text="Copiar poses.npy",
+        command=lambda: _copy_to_clipboard(clip_paths["poses_npy"], "poses.npy"),
+    ).pack(side=tk.LEFT, padx=2)
+    tk.Button(
+        frm_video,
+        text="Copiar poses_full",
+        command=lambda: _copy_to_clipboard(clip_paths["poses_full"], "poses_full.npy"),
+    ).pack(side=tk.LEFT, padx=2)
+    lbl_copy_ok.pack(side=tk.LEFT, padx=6)
 
     frm_mid = tk.Frame(root)
     frm_mid.pack(fill=tk.BOTH, expand=True)
@@ -704,6 +776,19 @@ def run_tk(
 
     show_video = tk.BooleanVar(value=True)
     btn_play = None
+
+    def _fill_info_panel(diag: dict, frame_i: int) -> None:
+        txt.delete("1.0", tk.END)
+        txt.insert(tk.END, "=== Rutas (seleccionar + Ctrl+C) ===\n")
+        for key in ("video", "clip_dir", "user_dir", "poses_npy", "poses_full", "valid_mask"):
+            if key in clip_paths:
+                txt.insert(tk.END, f"{key}:\n  {clip_paths[key]}\n")
+        txt.insert(tk.END, clip_summary)
+        txt.insert(tk.END, _format_diag(diag))
+        if frame_i in bad_frames:
+            txt.insert(tk.END, "\n*** frame marcado (heurística / sanity) ***\n")
+        if fail_frame is not None and frame_i == fail_frame:
+            txt.insert(tk.END, "\n>>> FRAME CULPABLE sanity <<<\n")
 
     def stop_play() -> None:
         play["on"] = False
@@ -735,13 +820,7 @@ def run_tk(
         photo = ImageTk.PhotoImage(img)
         canvas.configure(image=photo)
         canvas.image = photo
-        txt.delete("1.0", tk.END)
-        txt.insert(tk.END, clip_summary)
-        txt.insert(tk.END, _format_diag(diag))
-        if i in bad_frames:
-            txt.insert(tk.END, "\n*** frame marcado (heurística / sanity) ***\n")
-        if fail_frame is not None and i == fail_frame:
-            txt.insert(tk.END, "\n>>> FRAME CULPABLE sanity <<<\n")
+        _fill_info_panel(diag, i)
         scale.set(i)
 
     scale = tk.Scale(root, from_=0, to=max(0, n - 1), orient=tk.HORIZONTAL, length=900, command=lambda _v: None)
@@ -784,9 +863,7 @@ def run_tk(
         photo = ImageTk.PhotoImage(img)
         canvas.configure(image=photo)
         canvas.image = photo
-        txt.delete("1.0", tk.END)
-        txt.insert(tk.END, clip_summary)
-        txt.insert(tk.END, _format_diag(diag))
+        _fill_info_panel(diag, i)
         scale.set(i)
         play["after"] = root.after(delay_ms, tick_play)
 
