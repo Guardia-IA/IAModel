@@ -48,6 +48,12 @@ class SanityPoseConfig:
     min_collapsed_shoulder_width_torso_ratio: float = 0.06
     collapsed_shoulder_expand_min_step: float = 0.08
     max_keypoint_step_torso_l: float = 0.38
+    # Giro natural (frente → perfil → frente): ancho de hombros colapsa sin salto de cadera.
+    profile_turn_grace_enabled: bool = True
+    profile_turn_recover_frames: int = 16
+    profile_turn_recover_swr_frac: float = 0.55
+    # Si el ancla (cadera/hombro) se mueve tanto en un frame, no es solo perfil.
+    profile_turn_max_anchor_step: float = 0.32
 
 
 def _finite_point(p: np.ndarray) -> bool:
@@ -125,6 +131,74 @@ def _shoulder_line_angle_deg(frame: np.ndarray) -> float | None:
 def _angle_delta_deg(a: float, b: float) -> float:
     d = abs(b - a) % 360.0
     return min(d, 360.0 - d)
+
+
+def _anchor_step_torso_ratio_at(
+    i: int,
+    hip_centers: list[np.ndarray | None],
+    shoulder_mids: list[np.ndarray | None],
+    torso_lens: np.ndarray,
+) -> float:
+    if i <= 0:
+        return 0.0
+    tl = float(torso_lens[i]) if np.isfinite(torso_lens[i]) else 0.0
+    if tl < 1e-6:
+        return 0.0
+    step_ratios: list[float] = []
+    if hip_centers[i] is not None and hip_centers[i - 1] is not None:
+        hip_step = float(np.linalg.norm(hip_centers[i] - hip_centers[i - 1]))  # type: ignore[arg-type]
+        step_ratios.append(hip_step / tl)
+    if shoulder_mids[i] is not None and shoulder_mids[i - 1] is not None:
+        sh_step = float(np.linalg.norm(shoulder_mids[i] - shoulder_mids[i - 1]))  # type: ignore[arg-type]
+        step_ratios.append(sh_step / tl)
+    return max(step_ratios) if step_ratios else 0.0
+
+
+def _reference_shoulder_width_ratio(xy: np.ndarray, i: int, *, lookback: int = 12) -> float | None:
+    lo = max(0, i - lookback)
+    vals: list[float] = []
+    for j in range(lo, i):
+        swr = _shoulder_width_torso_ratio(xy[j])
+        if swr is not None:
+            vals.append(swr)
+    if vals:
+        return max(vals)
+    if i > 0:
+        return _shoulder_width_torso_ratio(xy[i - 1])
+    return None
+
+
+def _shoulder_width_recovers(
+    xy: np.ndarray,
+    i: int,
+    track_end_excl: int,
+    cfg: SanityPoseConfig,
+) -> bool:
+    ref = _reference_shoulder_width_ratio(xy, i)
+    if ref is None or ref < 1e-6:
+        return False
+    target = ref * float(cfg.profile_turn_recover_swr_frac)
+    hi = min(track_end_excl, i + 1 + int(cfg.profile_turn_recover_frames))
+    for j in range(i + 1, hi):
+        swr = _shoulder_width_torso_ratio(xy[j])
+        if swr is not None and swr >= target:
+            return True
+    return False
+
+
+def _is_recoverable_profile_turn(
+    xy: np.ndarray,
+    i: int,
+    track_end_excl: int,
+    cfg: SanityPoseConfig,
+    *,
+    anchor_step: float,
+) -> bool:
+    if not cfg.profile_turn_grace_enabled:
+        return False
+    if anchor_step > float(cfg.profile_turn_max_anchor_step):
+        return False
+    return _shoulder_width_recovers(xy, i, track_end_excl, cfg)
 
 
 def _torso_metrics(frame: np.ndarray) -> tuple[np.ndarray, float] | None:
@@ -398,9 +472,11 @@ def evaluate_sanity_pose(
     max_kp_step_frame = -1
     max_kp_name = ""
     width_min = float(cfg.min_shoulder_width_for_angle_check)
+    profile_grace_frames: list[int] = []
     for i in range(track_start + 1, track_end_excl):
         if i <= teleport_warmup_end:
             continue
+        anchor_step_i = _anchor_step_torso_ratio_at(i, hip_centers, shoulder_mids, torso_lens)
         swr_prev = _shoulder_width_torso_ratio(xy[i - 1])
         swr_curr = _shoulder_width_torso_ratio(xy[i])
         if swr_prev is not None and swr_curr is not None:
@@ -416,6 +492,11 @@ def evaluate_sanity_pose(
                 and min(swr_prev, swr_curr) < collapsed_lim
                 and swr_delta > expand_min
             ):
+                if _is_recoverable_profile_turn(
+                    xy, i, track_end_excl, cfg, anchor_step=anchor_step_i
+                ):
+                    profile_grace_frames.append(i)
+                    continue
                 meta["fail_reason"] = "torso_orientation_step"
                 meta["orientation_fail_kind"] = "shoulder_width_collapse_expand"
                 meta["shoulder_width_ratio_step"] = round(swr_delta, 4)
@@ -452,17 +533,52 @@ def evaluate_sanity_pose(
     meta["max_keypoint_step_torso_l"] = round(max_kp_step, 4)
     meta["max_keypoint_step_frame"] = max_kp_step_frame
     meta["max_keypoint_index"] = max_kp_name
+    if profile_grace_frames:
+        meta["profile_turn_grace_frames"] = profile_grace_frames
     if cfg.max_shoulder_width_ratio_step > 0 and max_swr_step > cfg.max_shoulder_width_ratio_step:
-        meta["fail_reason"] = "torso_orientation_step"
-        meta["orientation_fail_kind"] = "shoulder_width_ratio_step"
-        return False, meta
+        anchor_at = _anchor_step_torso_ratio_at(
+            max_swr_step_frame, hip_centers, shoulder_mids, torso_lens
+        )
+        if not _is_recoverable_profile_turn(
+            xy,
+            max_swr_step_frame,
+            track_end_excl,
+            cfg,
+            anchor_step=anchor_at,
+        ):
+            meta["fail_reason"] = "torso_orientation_step"
+            meta["orientation_fail_kind"] = "shoulder_width_ratio_step"
+            return False, meta
+        meta["profile_turn_grace_max_swr_frame"] = max_swr_step_frame
     if cfg.max_shoulder_angle_step_deg > 0 and max_sh_angle_step > cfg.max_shoulder_angle_step_deg:
-        meta["fail_reason"] = "torso_orientation_step"
-        meta["orientation_fail_kind"] = "shoulder_line_angle_step"
-        return False, meta
+        anchor_at = _anchor_step_torso_ratio_at(
+            max_sh_angle_step_frame, hip_centers, shoulder_mids, torso_lens
+        )
+        if not _is_recoverable_profile_turn(
+            xy,
+            max_sh_angle_step_frame,
+            track_end_excl,
+            cfg,
+            anchor_step=anchor_at,
+        ):
+            meta["fail_reason"] = "torso_orientation_step"
+            meta["orientation_fail_kind"] = "shoulder_line_angle_step"
+            return False, meta
+        meta["profile_turn_grace_max_angle_frame"] = max_sh_angle_step_frame
     if cfg.max_keypoint_step_torso_l > 0 and max_kp_step > cfg.max_keypoint_step_torso_l:
-        meta["fail_reason"] = "keypoint_teleport_step"
-        return False, meta
+        anchor_at = _anchor_step_torso_ratio_at(
+            max_kp_step_frame, hip_centers, shoulder_mids, torso_lens
+        )
+        if not _is_recoverable_profile_turn(
+            xy,
+            max_kp_step_frame,
+            track_end_excl,
+            cfg,
+            anchor_step=anchor_at,
+        ):
+            meta["fail_reason"] = "keypoint_teleport_step"
+            return False, meta
+        meta["profile_turn_grace_max_kp_frame"] = max_kp_step_frame
 
     for i in range(track_start + 1, track_end_excl):
         if hip_centers[i] is None or hip_centers[i - 1] is None:
