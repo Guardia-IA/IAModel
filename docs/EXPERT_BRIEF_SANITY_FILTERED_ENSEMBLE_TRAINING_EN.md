@@ -29,12 +29,13 @@ They want:
 One Markdown file, suggested name `EXPERT_RESPONSE_SANITY_ENSEMBLE_YYYYMMDD.md`, containing:
 
 1. **Executive summary** (≤12 bullets): what to train next, what to drop, expected FP/recall direction.
-2. **Answers to every question Q1–Q18** in §9. If data are missing, state the assumption and give a conditional recommendation. **Q8 and Q17–Q18 are mandatory:** other architectures, and whether the category mix (especially category 6) should be cut or some negative categories expanded.
+2. **Answers to every question Q1–Q19** in §9. If data are missing, state the assumption and give a conditional recommendation. **Q8, Q17, Q18 and Q19 are mandatory:** other architectures, whether the category mix (especially category 6) should be cut or some negative categories expanded, and any further recommendation or question you believe would improve the model.
 3. **Concrete campaign recipe**: dataset filters, the **clip-level split** in §2.3 (say if 80/10/10 should be pinned), sequence length and time base, augmentation policy (whether **5 variants per training clip** is right, or fewer, or class-dependent — **validation and test stay real clips only**), architecture shortlist (6–12 runs max, with epoch/LR/early-stop), ensemble rule, seeds, and a **do-not-run** list.
 4. **Why sanity filtering helps or hurts recall** under the failure modes in §3.
 5. **Ranked 6-week plan** with cost S/M/L and the metric that would kill the plan.
 6. **Acceptance criteria** in both **curated-clip** units and **session / interaction** units.
 7. **Architectures the owner has not tried** (or under-tried) that you would add, with a one-line reason each, and which ones you would **not** add.
+8. **Anything else you think matters** (§9 Q19). Do not stop at the numbered questions. Add recommendations, risks, and the questions the owner should answer next if they would change the campaign.
 
 Do not ask the owner what they want you to do. The task is this document.
 
@@ -359,7 +360,7 @@ If you disagree with step 4 or 7, replace them and explain the cost.
 
 ---
 
-## 9. Questions you must answer (Q1–Q18)
+## 9. Questions you must answer (Q1–Q19)
 
 **Q1. Sanity as a training filter.** Should every sanity fail be dropped, or only `track_teleport_step`, `limb_identity_swap`, and `keypoint_teleport_step`, while `torso_orientation_step` is kept when profile grace already passed? What fail rate on category 6 would make you **stop** and loosen the filter instead of training?
 
@@ -402,6 +403,14 @@ If you disagree with step 4 or 7, replace them and explain the cost.
 **Q17. Category mix (required).** Using the table in §2.2, is this distribution a good training prior? In particular: category 6 is **3 808 / 19 717 ≈ 19%** of usable clips and **91%** of positives, many of them staged aisle robberies. Should the owner **subsample category 6** (and to what fraction), **leave it**, or **collect or upweight** other categories? Call out categories that are too small to learn (8, 10, 11, 12) and categories with a high fail rate that may be glitch-heavy rather than “hard negatives” (7 at 48% fail, 3 at 26%, 5 at 20% with 1 126 fails). Give one concrete sampling recipe (clips per category in train, or weights) and say what happens to robbery recall if category 6 is cut in half.
 
 **Q18. Architectures again, as a decision.** After Q7 and Q8, write the **exact list of runs** you want in the next campaign (name, why it is there, epochs, whether it is a new family). Separate “must train” from “only if the first wave looks stuck.” Similar copies (48 vs 49 vs 50) need a one-line justification or they are cut.
+
+**Q19. What else (required).** After Q1–Q18, add whatever else you believe would improve this model and was not asked. Use three short lists:
+
+- **Recommendations** you would make even though the brief did not ask (data, labels, split, loss, threshold, ensemble, evaluation, production mismatch). Each one: what to do, why, and what evidence would show it was wrong.
+- **Questions the owner should answer** before or during the campaign, but only ones whose answer would change the recipe. Skip questions you can already resolve from this document.
+- **What you would not spend time on.**
+
+If you have nothing to add, say so in one line and why the brief already covers it. Do not pad.
 
 ---
 
