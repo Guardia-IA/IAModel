@@ -7,6 +7,15 @@ Uso:
   python3 -u preflight_sanity_data_result.py --data-root /ruta/data_result --json-out ./report.json
   python3 -u preflight_sanity_data_result.py --data-root /ruta/data_result --sample-every 10 --debug 5
 
+CSV para el visor Tk (junto al JSON por defecto):
+  python3 -u preflight_sanity_data_result.py --data-root /ruta/data_result \\
+    --json-out ./preflight_sanity.json \\
+    --viewer-csv-out ./sanity_fail_viewer_100.csv --viewer-csv-total 100 --viewer-csv-cat6 35
+
+  cd ../experiments/triton_pose_extract
+  python3 -u scripts/c1_pose_debug_viewer.py \\
+    --playlist-csv ../../sanity/sanity_fail_viewer_100.csv --skip-extract
+
 En SSH, usa ``python3 -u`` (o ``stdbuf -oL``) para ver la traza en tiempo real.
 
 Evalúa sanity en ``poses_full.npy`` si existe (grilla alineada a C3); si no, ``poses.npy``.
@@ -45,6 +54,19 @@ def _log(msg: str, *, err: bool = False) -> None:
 IAMODEL_DIR = Path(__file__).resolve().parents[1]
 SANITY_DIR = Path(__file__).resolve().parent
 TRAINING_DIR = IAMODEL_DIR / "experiments" / "training"
+
+_VIEWER_CSV_MOD = None
+
+
+def _viewer_csv_writer():
+    global _VIEWER_CSV_MOD
+    if _VIEWER_CSV_MOD is None:
+        if str(SANITY_DIR) not in sys.path:
+            sys.path.insert(0, str(SANITY_DIR))
+        import export_sanity_fail_sample_csv as mod
+
+        _VIEWER_CSV_MOD = mod
+    return _VIEWER_CSV_MOD.write_viewer_playlist_csv
 
 _TRAINING = None
 
@@ -796,6 +818,37 @@ def main() -> int:
         action="store_true",
         help="Solo pulse + sanity FAIL (sin línea por cada clip OK)",
     )
+    ap.add_argument(
+        "--viewer-csv-out",
+        type=Path,
+        default=None,
+        help="CSV playlist para c1_pose_debug_viewer (--playlist-csv). "
+        "Si se omite la ruta pero usas --viewer-csv, default junto al JSON: "
+        "<json_stem>_viewer_<N>.csv",
+    )
+    ap.add_argument(
+        "--viewer-csv",
+        action="store_true",
+        help="Escribir CSV del visor (muestra de FAIL). Implica ruta por defecto si no pasas --viewer-csv-out",
+    )
+    ap.add_argument(
+        "--no-viewer-csv",
+        action="store_true",
+        help="No generar CSV del visor aunque se escriba JSON",
+    )
+    ap.add_argument("--viewer-csv-total", type=int, default=100, help="Filas en CSV muestra (default 100)")
+    ap.add_argument(
+        "--viewer-csv-cat6",
+        type=int,
+        default=35,
+        help="Mínimo de categoría 6 (robos) en la muestra CSV (default 35)",
+    )
+    ap.add_argument("--viewer-csv-seed", type=int, default=42)
+    ap.add_argument(
+        "--viewer-csv-all",
+        action="store_true",
+        help="CSV con todos los sanity FAIL (no muestrear)",
+    )
     args = ap.parse_args()
 
     stats = run_scan(args)
@@ -827,6 +880,43 @@ def main() -> int:
             f"[json] {json_path.resolve()} | "
             f"failures={len(stats.fail_records)} samples={len(stats.sample_records)}"
         )
+
+        want_csv = bool(args.viewer_csv) or args.viewer_csv_out is not None
+        if args.no_viewer_csv:
+            want_csv = False
+        elif not want_csv and not args.no_viewer_csv:
+            # Por defecto: si hay JSON, generar muestra CSV para el visor.
+            want_csv = bool(stats.fail_records)
+
+        if want_csv and stats.fail_records:
+            csv_path = args.viewer_csv_out
+            if csv_path is None:
+                n = int(args.viewer_csv_total)
+                suffix = "all" if args.viewer_csv_all else str(n)
+                csv_path = json_path.with_name(f"{json_path.stem}_viewer_{suffix}.csv")
+            try:
+                write_csv = _viewer_csv_writer()
+                n_rows, n6, missing_vid = write_csv(
+                    stats.fail_records,
+                    csv_path,
+                    total=int(args.viewer_csv_total),
+                    cat6=int(args.viewer_csv_cat6),
+                    seed=int(args.viewer_csv_seed),
+                    export_all=bool(args.viewer_csv_all),
+                )
+                _log(
+                    f"[viewer-csv] {csv_path.resolve()} | rows={n_rows} cat6={n6} "
+                    f"sin_video={missing_vid}"
+                )
+                _log(
+                    "Visor: cd IAModel/experiments/triton_pose_extract && "
+                    f"python3 -u scripts/c1_pose_debug_viewer.py "
+                    f"--playlist-csv {csv_path.resolve()} --skip-extract"
+                )
+            except ValueError as exc:
+                _log(f"[viewer-csv] skip: {exc}", err=True)
+        elif want_csv:
+            _log("[viewer-csv] skip: no hay sanity_failures en este run")
 
     return 0
 

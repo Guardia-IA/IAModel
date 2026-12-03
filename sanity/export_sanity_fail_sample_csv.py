@@ -123,6 +123,58 @@ def _sample_failures(
     return picked[:total]
 
 
+VIEWER_CSV_FIELDS = [
+    "idx",
+    "category",
+    "clip_name",
+    "clip_relpath",
+    "clip_dir",
+    "user_dir",
+    "video_path",
+    "sanity_fail_reason",
+    "poses_full",
+    "poses_npy",
+    "track_id",
+]
+
+
+def write_viewer_playlist_csv(
+    failures: list[dict[str, Any]],
+    out_path: Path,
+    *,
+    total: int = 100,
+    cat6: int = 35,
+    seed: int = 42,
+    export_all: bool = False,
+) -> tuple[int, int, int]:
+    """
+    Escribe CSV compatible con c1_pose_debug_viewer.py --playlist-csv.
+    Returns (n_rows, n_cat6, missing_video_path).
+    """
+    if not failures:
+        raise ValueError("sin sanity_failures para exportar")
+    if export_all:
+        picked = failures
+    else:
+        picked = _sample_failures(
+            failures, total=max(1, total), cat6=max(0, cat6), seed=seed
+        )
+    out_path = out_path.expanduser().resolve()
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    missing_video = 0
+    with out_path.open("w", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, fieldnames=VIEWER_CSV_FIELDS)
+        w.writeheader()
+        for i, rec in enumerate(picked, start=1):
+            row = _row_from_failure(rec)
+            row["idx"] = str(i)
+            if not row["video_path"]:
+                missing_video += 1
+            w.writerow(row)
+    n6 = sum(1 for r in picked if int(r.get("category") or -1) == 6)
+    return len(picked), n6, missing_video
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="CSV muestra de sanity_failures (preflight JSON)")
     ap.add_argument("--json", type=Path, required=True, help="Informe preflight_sanity_*.json")
@@ -142,45 +194,20 @@ def main() -> int:
     if not failures:
         raise SystemExit(f"Sin sanity_failures en {args.json}")
 
-    if args.all:
-        picked = failures
-    else:
-        picked = _sample_failures(
-            failures, total=max(1, args.total), cat6=max(0, args.cat6), seed=args.seed
-        )
-
-    fieldnames = [
-        "idx",
-        "category",
-        "clip_name",
-        "clip_relpath",
-        "clip_dir",
-        "user_dir",
-        "video_path",
-        "sanity_fail_reason",
-        "poses_full",
-        "poses_npy",
-        "track_id",
-    ]
-    args.out.parent.mkdir(parents=True, exist_ok=True)
-    missing_video = 0
-    with args.out.open("w", newline="", encoding="utf-8") as f:
-        w = csv.DictWriter(f, fieldnames=fieldnames)
-        w.writeheader()
-        for i, rec in enumerate(picked, start=1):
-            row = _row_from_failure(rec)
-            row["idx"] = str(i)
-            if not row["video_path"]:
-                missing_video += 1
-            w.writerow(row)
-
-    n6 = sum(1 for r in picked if int(r.get("category") or -1) == 6)
+    n_rows, n6, missing = write_viewer_playlist_csv(
+        failures,
+        args.out,
+        total=args.total,
+        cat6=args.cat6,
+        seed=args.seed,
+        export_all=args.all,
+    )
     print(
-        f"Wrote {len(picked)} rows -> {args.out.resolve()} "
-        f"(cat6={n6}, sin video_path={missing_video})",
+        f"Wrote {n_rows} rows -> {args.out.resolve()} "
+        f"(cat6={n6}, sin video_path={missing})",
         flush=True,
     )
-    if missing_video:
+    if missing:
         print(
             "AVISO: filas sin video_path: rellena a mano o mira meta.json (video_source).",
             flush=True,
